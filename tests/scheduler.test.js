@@ -6,6 +6,7 @@ const path = require('path');
 
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'yos-sched-'));
 const { WatchScheduler } = require('../src/scheduler');
+const { YosemiteScraper } = require('../src/scraper');
 
 const watch = {
   id: 'w1',
@@ -71,4 +72,27 @@ test('a failed check is broadcast as a watchError instead of staying silent', as
   const failure = events.find(e => e.type === 'watchError');
   assert.ok(failure);
   assert.match(failure.data.message, /offline/);
+});
+
+test('when every search fails, the scheduler keeps the previous openings and reports a failed check', async () => {
+  const scraper = new YosemiteScraper();
+  scraper.ensureBrowser = async () => ({
+    newContext: async () => ({ async addInitScript() {}, async close() {} })
+  });
+  scraper.createConfiguredPage = async () => ({});
+  scraper.searchOnce = async () => { throw new Error('Booking form did not load'); };
+  const { scheduler, events, state } = makeScheduler(scraper);
+  const previous = { matches: [match] };
+  state.watchResults.w1 = previous;
+  state.seenKeys.w1 = [match.key];
+  scheduler.getConfig = () => ({ watches: [{ ...watch, properties: ['Y'], matchMode: 'both' }] });
+  scheduler.queue.push(watch.id);
+
+  await scheduler.processQueue();
+
+  assert.match(state.watchErrors.w1.message, /Booking form did not load/);
+  assert.equal(state.watchResults.w1, previous);
+  assert.deepEqual(state.seenKeys.w1, [match.key]);
+  assert.ok(events.some(e => e.type === 'watchError'));
+  assert.ok(!events.some(e => e.type === 'watchResult' || e.type === 'alert'));
 });

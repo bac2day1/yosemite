@@ -77,38 +77,33 @@ class YosemiteScraper {
       throw new Error(`Unknown property code: ${propertyCode}`);
     }
 
-    // Ensure we are on a page with the live search widget loaded
-    const currentUrl = page.url();
-    if (!currentUrl.startsWith('https://reservations.ahlsmsworld.com/Yosemite/')) {
-      await page.goto(SEARCH_LANDING_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    }
+    // The results page has its own selects and hides the booking widget.
+    await page.goto(SEARCH_LANDING_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
     // The search form appears when the site is up; a maintenance notice appears when it is not.
     const pageState = await page.waitForFunction(pattern => {
-      if ([...document.querySelectorAll('select')].some(s => s.offsetParent !== null)) return 'form';
+      if (document.querySelector('#box-widget_ProductSelection')?.offsetParent) return 'form';
       if (new RegExp(pattern, 'i').test(document.body ? document.body.innerText : '')) return 'offline';
       return false;
     }, OUTAGE_PATTERN, { timeout: 25000 }).then(handle => handle.jsonValue());
     if (pageState === 'offline') {
       throw new SiteOfflineError(detectSiteOutage(await page.locator('body').innerText()) || 'maintenance');
     }
-    const visSelects = page.locator('select:visible');
-
     // Wait for loading overlay to clear if present
     await page.locator('.wxa-loading-overlay, .blockUI').waitFor({ state: 'hidden', timeout: 10000 }).catch(() => {});
 
     // Select property, rooms, adults, children
-    await visSelects.nth(0).selectOption({ label: prop.dropdownLabel });
+    await page.locator('#box-widget_ProductSelection').selectOption({ label: prop.dropdownLabel });
     await page.waitForTimeout(350);
-    await visSelects.nth(1).selectOption(String(rooms));
-    await visSelects.nth(2).selectOption(String(adults));
-    await visSelects.nth(3).selectOption(String(children));
+    await page.locator('#box-widget_UnitCount').selectOption(String(rooms));
+    await page.locator('#box-widget_Adults').selectOption(String(adults));
+    await page.locator('#box-widget_Children').selectOption(String(children));
 
     // Fill Check-in & Check-out in MM/DD/YYYY format
-    const visInputs = page.locator('input[type="text"]:visible');
-    await visInputs.nth(0).fill(toUsDate(checkIn));
-    await visInputs.nth(1).fill(toUsDate(checkOut));
-    await visInputs.nth(1).press('Tab').catch(() => {});
+    await page.locator('#box-widget_ArrivalDate').fill(toUsDate(checkIn));
+    const departure = page.locator('#box-widget_DepartureDate');
+    await departure.fill(toUsDate(checkOut));
+    await departure.press('Tab');
     await page.waitForTimeout(250);
 
     // Click Check Availability (or Search)
@@ -310,8 +305,6 @@ class YosemiteScraper {
                 error: err.message,
                 rooms: []
               };
-              // Reload landing page on error so next step starts cleanly
-              await page.goto(SEARCH_LANDING_URL, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
             }
           }
         }
@@ -320,12 +313,18 @@ class YosemiteScraper {
       await context.close().catch(() => {});
     }
 
+    const errors = partyResults.flatMap(p => p.errors);
+    if (errors.length > 0 && errors.length === totalSteps) {
+      const { propertyName, message } = errors[0];
+      throw new Error(`Yosemite returned no usable search results. ${propertyName}: ${message}`);
+    }
+
     return {
       watchId: watch.id,
       checkedAt: new Date().toISOString(),
       parties: partyResults,
       matches,
-      errors: partyResults.flatMap(p => p.errors)
+      errors
     };
   }
 }

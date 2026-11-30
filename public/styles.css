@@ -717,7 +717,7 @@ form.modal-body { padding-bottom: 0; }
   .stat-sub { font-size: 13px; }
   .watch { padding: 20px 16px 14px 20px; border-radius: 18px; }
   .watch-title { font-size: 21px; }
-  .watch-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; width: 100%; }
+  .watch-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%; }
   .watch-actions .btn-keep-label { grid-column: 1 / -1; }
   .watch-actions .btn { padding: 0 8px; }
   .btn-label { display: none; }

@@ -407,7 +407,6 @@
             <div class="watch-actions">
               <button class="btn btn-secondary btn-sm btn-keep-label" data-action="check" data-id="${escapeHtml(w.id)}" ${isRunning ? 'disabled' : ''}>${ico('refresh-cw')}<span class="btn-label">${isRunning ? 'Checking…' : 'Check now'}</span></button>
               <button class="btn btn-ghost btn-sm" data-action="edit" data-id="${escapeHtml(w.id)}" aria-label="Edit" title="Edit">${ico('pencil')}<span class="btn-label">Edit</span></button>
-              <button class="btn btn-ghost btn-sm" data-action="link" data-id="${escapeHtml(w.id)}" aria-label="Copy a link straight to this watch’s settings" title="Copy a link straight to this watch’s settings">${ico('link')}<span class="btn-label">Link</span></button>
               <button class="btn btn-ghost btn-sm" data-action="toggle" data-id="${escapeHtml(w.id)}" aria-label="${w.enabled ? 'Pause' : 'Resume'}" title="${w.enabled ? 'Pause' : 'Resume'}">${ico(w.enabled ? 'pause' : 'play')}<span class="btn-label">${w.enabled ? 'Pause' : 'Resume'}</span></button>
               <button class="btn btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(w.id)}" aria-label="Delete" title="Delete">${ico('trash-2')}<span class="btn-label">Delete</span></button>
             </div>
@@ -482,7 +481,6 @@
 
   // ---------- Deep links: #/watch/<id> opens that watch's settings ----------
   const watchHash = id => `#/watch/${encodeURIComponent(id)}`;
-  const watchUrl = id => `${location.origin}${location.pathname}${watchHash(id)}`;
 
   function clearWatchHash() {
     if (location.hash.startsWith('#/watch/')) history.replaceState(null, '', location.pathname + location.search);
@@ -676,9 +674,6 @@
       try {
         if (action === 'edit') {
           openWatchEditor(watch);
-        } else if (action === 'link') {
-          await navigator.clipboard?.writeText(watchUrl(watch.id)).catch(() => {});
-          showToast(`Link copied. It opens “${watch.name}” directly.`);
         } else if (action === 'book' || action === 'booked-match') {
           const nights = action === 'book' ? [btn.getAttribute('data-night')] : btn.getAttribute('data-nights').split(',');
           const list = nights.map(shortDay).join(', ');
