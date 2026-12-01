@@ -2,8 +2,10 @@
   const appState = {
     properties: {},
     config: { alerts: {}, watches: [] },
-    state: { watchResults: {}, watchErrors: {}, alertHistory: [] },
-    runtime: { running: null, queue: [], nextRunAt: {} }
+    state: { watchResults: {}, watchErrors: {}, alertHistory: [], openings: {} },
+    runtime: { running: null, queue: [], nextRunAt: {} },
+    health: null,
+    healthOpen: false
   };
 
   const $ = id => document.getElementById(id);
@@ -92,6 +94,28 @@
   }
 
   // ---------- Formatting ----------
+  // "just now", "14m ago", "3h ago", "2d ago": how long ago something happened
+  function ago(iso) {
+    if (!iso) return 'a while ago';
+    const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+    if (sec < 45) return 'just now';
+    const min = Math.round(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    const hours = Math.floor(min / 60);
+    if (hours < 24) return `${hours}h${min % 60 >= 10 ? ` ${min % 60}m` : ''} ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
+
+  // A span of time in words: "12m", "3h 20m", "2d"
+  function duration(ms) {
+    if (!(ms >= 60 * 1000)) return '';
+    const min = Math.round(ms / 60000);
+    if (min < 60) return `${min}m`;
+    const hours = Math.floor(min / 60);
+    if (hours < 24) return `${hours}h${min % 60 >= 10 ? ` ${min % 60}m` : ''}`;
+    return `${Math.floor(hours / 24)}d`;
+  }
+
   function formatTimeAgo(iso) {
     if (!iso) return 'Not checked yet';
     const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
@@ -203,10 +227,110 @@
     });
   }
 
-  // Openings nobody still needs (because those nights are booked) are hidden
-  const liveMatches = watch => (appState.state.watchResults[watch.id]?.matches || []).filter(
-    m => m.checkOut === addDay(m.checkIn) && roomsForMatch(watch, m).length > 0
-  );
+  // What we remember about a watch's openings, minus nights nobody still needs (because they're booked)
+  const openingRecords = watch => Object.values(appState.state.openings?.[watch.id]?.records || {})
+    .filter(record => roomsForMatch(watch, record).length > 0);
+
+  // One-night records grouped by property and accommodation, back-to-back nights combined,
+  // split into the three things we can know: open now, seen but couldn't re-check, and gone
+  const openingsFor = watch => {
+    const records = openingRecords(watch);
+    const group = list => window.YosemiteOpenings.groupOpenings(list, {
+      stay: { checkIn: watch.checkIn, checkOut: watch.checkOut },
+      propertyOrder: watch.properties,
+      servesFor: match => (roomsOf(watch).length > 1 ? roomsForMatch(watch, match).map(r => r.label) : [])
+    });
+    const by = status => records.filter(record => record.status === status);
+    return {
+      available: group(by('available')),
+      unknown: group(by('unknown')),
+      gone: group(by('gone').sort((a, b) => b.goneAt.localeCompare(a.goneAt)).slice(0, 24))
+    };
+  };
+  const dayLabel = iso => parseIso(iso).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const money = n => '$' + n.toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 });
+  const stayPrice = stay => {
+    if (stay.priceLow === null) return stay.priceText || 'See rate';
+    return stay.priceLow === stay.priceHigh ? money(stay.priceLow) : `${money(stay.priceLow)}–${money(stay.priceHigh).slice(1)}`;
+  };
+
+  const OPENING_KINDS = {
+    available: { icon: 'sparkles', title: n => `${plural(n, 'opening')} available right now` },
+    unknown: { icon: 'circle-alert', title: n => `${plural(n, 'opening')} seen earlier, couldn’t re-check` },
+    gone: { icon: 'clock', title: n => `${plural(n, 'opening')} gone` }
+  };
+
+  function openingNote(kind, group) {
+    const stays = group.properties.flatMap(p => p.options.flatMap(o => o.stays));
+    const latest = key => stays.map(s => s[key]).filter(Boolean).sort().pop();
+    if (kind === 'available') {
+      const whole = group.wholeStayCount;
+      return `${whole > 0 ? `${whole === 1 ? '1 covers' : `${whole} cover`} your whole stay` : 'None cover your whole stay yet · back-to-back nights are combined'} · confirmed ${ago(latest('seenAt'))}`;
+    }
+    if (kind === 'unknown') return `Last confirmed ${ago(latest('seenAt'))}. Yosemite hasn’t answered since, so they may or may not still be open.`;
+    return 'A successful check no longer listed these, most likely because someone booked them.';
+  }
+
+  function stayWhen(kind, stay) {
+    if (kind === 'unknown') return `<span class="stay-when is-unknown">${ico('circle-alert')}Last seen ${escapeHtml(ago(stay.seenAt))}</span>`;
+    if (kind === 'gone') {
+      const open = duration(Date.parse(stay.goneAt) - Date.parse(stay.firstSeenAt));
+      return `<span class="stay-when">${ico('clock')}Gone ${escapeHtml(ago(stay.goneAt))}${open ? ` · was open ${escapeHtml(open)}` : ''}</span>`;
+    }
+    return '';
+  }
+
+  function renderOpenings(w, group, kind) {
+    if (group.stayCount === 0) return '';
+    const copy = OPENING_KINDS[kind];
+    return `
+        <section class="openings is-${kind}" aria-label="${escapeHtml(copy.title(group.stayCount))}">
+          <header class="openings-head">
+            ${ico(copy.icon)}
+            <div>
+              <h4>${escapeHtml(copy.title(group.stayCount))}</h4>
+              <p>${escapeHtml(openingNote(kind, group))}</p>
+            </div>
+          </header>
+          ${group.properties.map(property => {
+            const prop = appState.properties[property.propertyCode] || {};
+            const count = property.options.reduce((sum, option) => sum + option.stays.length, 0);
+            return `
+          <section class="opening-prop">
+            <header class="opening-prop-head">
+              <span class="prop-icon">${ico(PROPERTY_ICONS[property.propertyCode] || 'bed-double')}</span>
+              <span class="prop-name">${escapeHtml(property.propertyName)}</span>
+              <span class="opening-count">${plural(count, 'opening')}</span>
+            </header>
+            <ul class="opening-list">
+              ${property.options.map(option => `
+              <li class="opening">
+                <div class="opening-name">
+                  <span>${escapeHtml(option.roomName)}</span>
+                  ${option.serves.length ? `<span class="opening-for">${ico('users')}For ${escapeHtml(option.serves.join(', '))}</span>` : ''}
+                </div>
+                <ul class="stays">
+                  ${option.stays.map(stay => `
+                  <li class="stay${stay.wholeStay && kind !== 'gone' ? ' is-whole' : ''}">
+                    <div class="stay-dates">
+                      <strong>${escapeHtml(dayLabel(stay.checkIn))} <span aria-label="to">→</span> ${escapeHtml(dayLabel(stay.checkOut))}</strong>
+                      <span class="stay-nights">${plural(stay.nights.length, 'night')}</span>
+                      ${stay.wholeStay && kind !== 'gone' ? `<span class="badge badge-ok">${ico('check')}Whole stay</span>` : ''}
+                      ${stayWhen(kind, stay)}
+                    </div>
+                    <div class="stay-price">${escapeHtml(stayPrice(stay))}<small>/night</small></div>
+                    ${kind === 'gone' ? '' : `<div class="stay-actions">
+                      <button type="button" class="btn btn-ghost btn-sm" data-action="booked-match" data-id="${escapeHtml(w.id)}" data-nights="${stay.nights.join(',')}" data-party-key="${escapeHtml(option.partyKey)}" data-room="${escapeHtml(option.roomName)}" data-for="${escapeHtml(option.serves[0] || '')}" aria-label="I booked ${escapeHtml(option.roomName)}, ${escapeHtml(dayLabel(stay.checkIn))} to ${escapeHtml(dayLabel(stay.checkOut))}" title="Booked it? We’ll stop looking for ${stay.nights.length === 1 ? 'this night' : 'these nights'}">${ico('calendar-check')}<span class="btn-label"> I booked it</span></button>
+                      <a class="btn btn-primary btn-sm" href="${escapeHtml(property.bookingUrl || prop.bookingUrl || '#')}" target="_blank" rel="noopener">Book now ${ico('external-link')}</a>
+                    </div>`}
+                  </li>`).join('')}
+                </ul>
+              </li>`).join('')}
+            </ul>
+          </section>`;
+          }).join('')}
+        </section>`;
+  }
 
   async function setBooked(watchId, { nights, booked, roomId, partyKey }) {
     const res = await api(`/api/watches/${watchId}/booked`, { method: 'POST', body: JSON.stringify({ nights, booked, roomId, partyKey }) });
@@ -221,7 +345,7 @@
   function renderSummary() {
     $('statActiveWatches').textContent = String(appState.config.watches.filter(w => w.enabled).length);
     let totalMatches = 0;
-    for (const w of appState.config.watches) totalMatches += liveMatches(w).length;
+    for (const w of appState.config.watches) totalMatches += openingsFor(w).available.stayCount;
     $('statOpenings').textContent = String(totalMatches);
     renderCountdown();
     document.title = totalMatches > 0 ? `(${totalMatches}) ${BASE_TITLE}` : BASE_TITLE;
@@ -241,7 +365,7 @@
 
   function currentMatchKeys() {
     const map = new Map();
-    for (const w of appState.config.watches) map.set(w.id, new Set(liveMatches(w).map(m => m.key)));
+    for (const w of appState.config.watches) map.set(w.id, new Set(openingRecords(w).filter(r => r.status === 'available').map(r => r.key)));
     return map;
   }
 
@@ -271,7 +395,7 @@
 
     container.innerHTML = watches.map(w => {
       const res = appState.state.watchResults[w.id];
-      const matches = liveMatches(w);
+      const openings = openingsFor(w);
       const isRunning = appState.runtime.running?.watchId === w.id;
       const isQueued = appState.runtime.queue.includes(w.id);
       const failure = appState.state.watchErrors?.[w.id];
@@ -311,8 +435,6 @@
       const lastChecked = res?.checkedAt
         ? formatTimeAgo(res.checkedAt)
         : (failure ? 'never (still retrying)' : 'waiting for first check');
-      // After a failed check, earlier openings are history, not live availability
-      const stale = Boolean(failure && res?.checkedAt && new Date(res.checkedAt) < new Date(failure.at));
 
       const chips = [
         `<li class="chip">${ico('calendar-days')}<span><strong>${escapeHtml(stay.range)}</strong> · ${stay.nights}</span></li>`,
@@ -324,31 +446,14 @@
         `<li class="chip chip-rule">${ico('moon')}<span>Night-by-night search</span></li>`
       ].join('');
 
-      const matchesHtml = matches.length > 0 ? `
-        <div class="matches">
-          <div class="matches-head">${ico('sparkles')}${stale
-            ? `${plural(matches.length, 'opening')} from the last successful check · ${escapeHtml(formatTimeAgo(res.checkedAt))}`
-            : `${plural(matches.length, 'opening')} available right now`}</div>
-          <div class="match-grid">
-            ${matches.map(m => {
-              const matchNights = m.segmentKind === 'night' ? [m.checkIn] : nightsBetween(m.checkIn, m.checkOut);
-              const serves = multiRoom ? roomsForMatch(w, m).map(r => r.label) : [];
-              return `
-              <div class="match">
-                <span class="match-where">${escapeHtml(m.propertyName)} · ${escapeHtml(m.segmentLabel)}</span>
-                <span class="match-room">${escapeHtml(m.roomName)}</span>
-                ${serves.length ? `<span class="match-for">${ico('users')}For ${escapeHtml(serves.join(', '))}</span>` : ''}
-                <div class="match-foot">
-                  <span class="match-price">${escapeHtml(m.priceText || 'See rate')}<small> / night</small></span>
-                  <span class="match-actions">
-                    <button type="button" class="btn btn-ghost btn-sm" data-action="booked-match" data-id="${escapeHtml(w.id)}" data-nights="${matchNights.join(',')}" data-party-key="${escapeHtml(m.partyKey || '')}" data-room="${escapeHtml(m.roomName)}" data-for="${escapeHtml(serves[0] || '')}" title="Booked it? We’ll stop looking for ${matchNights.length === 1 ? 'this night' : 'these nights'}">${ico('calendar-check')} I booked it</button>
-                    <a class="btn btn-primary btn-sm" href="${escapeHtml(m.bookingUrl)}" target="_blank" rel="noopener">Book now ${ico('external-link')}</a>
-                  </span>
-                </div>
-              </div>`;
-            }).join('')}
-          </div>
-        </div>` : '';
+      // The four things we can say about a watch: nothing found yet, open now, seen but couldn't re-check, and gone
+      const anyOpenings = openings.available.stayCount + openings.unknown.stayCount + openings.gone.stayCount > 0;
+      const matchesHtml = [
+        renderOpenings(w, openings.available, 'available'),
+        renderOpenings(w, openings.unknown, 'unknown'),
+        renderOpenings(w, openings.gone, 'gone'),
+        !anyOpenings && res?.checkedAt ? `<p class="openings-empty">${ico('radar')}<span>Nothing open yet. We’ll alert you the moment a room appears.</span></p>` : ''
+      ].join('');
 
       // Results are kept per search (per group of guests); older saved results had a single set
       const partyResult = group => res?.parties
@@ -393,11 +498,18 @@
         return `<div class="party">${heading}<div class="props">${boxes}</div></div>`;
       }).join('');
 
-      const nextText = isRunning ? 'Checking now' : isQueued ? 'Queued next'
+      const cooldownUntil = appState.runtime.siteCooldownUntil || 0;
+      const budgetUntil = appState.runtime.budgetResumeAt || 0;
+      const nextText = isRunning ? 'Checking now'
+        : ((w.enabled || isQueued) && cooldownUntil > Date.now())
+          ? `Booking site cooldown · ${formatCountdown(isQueued ? cooldownUntil : Math.max(cooldownUntil, appState.runtime.nextRunAt[w.id] || 0))}`
+          : ((w.enabled || isQueued) && budgetUntil > Date.now())
+            ? `Hourly search budget used up · ${formatCountdown(budgetUntil)}`
+          : isQueued ? 'Queued next'
         : (w.enabled ? (appState.runtime.nextRunAt[w.id] ? formatCountdown(appState.runtime.nextRunAt[w.id]) : 'Scheduling next check') : 'Paused');
 
       return `
-        <article class="watch${w.enabled ? '' : ' is-paused'}${allBooked ? ' is-complete' : ''}${matches.length > 0 ? ' has-matches' : ''}" data-watch-id="${escapeHtml(w.id)}">
+        <article class="watch${w.enabled ? '' : ' is-paused'}${allBooked ? ' is-complete' : ''}${openings.available.stayCount > 0 ? ' has-matches' : ''}" data-watch-id="${escapeHtml(w.id)}">
           <header class="watch-head">
             <div class="watch-titles">
               <h3 class="watch-title">${escapeHtml(w.name)}</h3>
@@ -456,10 +568,72 @@
       </li>`).join('')}</ol>`;
   }
 
+  // ---------- Booking-site health ----------
+  const pct = rate => (rate === null || rate === undefined ? '–' : `${Math.round(rate * 100)}%`);
+  const OUTCOME_TEXT = { ok: 'accepted', declined: 'declined', offline: 'site offline', timeout: 'timed out', error: 'error' };
+
+  function healthTable(title, rows) {
+    const used = rows.filter(row => row.n > 0);
+    if (!used.length) return '';
+    return `<div class="health-block"><h5>${escapeHtml(title)}</h5><table class="health-table"><thead><tr><th>When</th><th>Searches</th><th>Declined</th></tr></thead><tbody>${used.map(row =>
+      `<tr><td>${escapeHtml(row.label)}</td><td>${row.n}</td><td><span class="health-bar" style="--w:${Math.round((row.rate || 0) * 100)}%"></span>${pct(row.rate)}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+
+  function renderHealth() {
+    const el = $('healthContainer');
+    const health = appState.health;
+    if (!health) { el.innerHTML = ''; return; }
+    const { pacing: p, analysis: a } = health;
+    const now = Date.now();
+    const answered = a.last24h.ok + a.last24h.declined;
+    const cooling = health.cooldownUntil > now;
+    const budgetOut = p.budgetLeft === 0 && p.budgetResumeAt > now;
+    const status = cooling ? ['warn', `Cooling down · resumes in ${duration(health.cooldownUntil - now) || 'under a minute'}`]
+      : budgetOut ? ['warn', `Hourly budget used up · resumes in ${duration(p.budgetResumeAt - now) || 'under a minute'}`]
+      : ['ok', 'Normal'];
+    const dots = a.timeline.map(item => `<span class="health-dot is-${escapeHtml(item.outcome)}" title="${escapeHtml(new Date(item.t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))} · ${escapeHtml(OUTCOME_TEXT[item.outcome] || item.outcome)}"></span>`).join('');
+
+    el.innerHTML = `
+      <div class="health-top">
+        <span class="badge badge-${status[0]}">${escapeHtml(status[1])}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="toggle-health" aria-expanded="${appState.healthOpen}">${appState.healthOpen ? 'Hide details' : 'Show details'}</button>
+      </div>
+      <div class="health-tiles">
+        <div class="health-tile"><span class="lbl">Accepted, last 24h</span><strong>${answered ? `${a.last24h.ok} of ${answered}` : '–'}</strong><small>${answered ? pct(a.last24h.ok / answered) : 'no searches yet'}</small></div>
+        <div class="health-tile"><span class="lbl">This hour</span><strong>${p.usedLastHour} of ${p.budgetPerHour}</strong><small>searches used / allowed</small></div>
+        <div class="health-tile"><span class="lbl">Spacing</span><strong>${p.gapSeconds}s</strong><small>between searches</small></div>
+        <div class="health-tile"><span class="lbl">Browser</span><strong>${p.mode === 'fresh' ? 'New each check' : 'Reused session'}</strong><small>${p.modeSince ? `switched ${escapeHtml(ago(p.modeSince))}` : 'switches if declines persist'}</small></div>
+      </div>
+      ${a.timeline.length ? `<div class="health-line"><span class="lbl">Last ${a.timeline.length} searches</span><div class="health-dots">${dots}</div></div>` : ''}
+      ${health.insights?.length ? `<ul class="health-insights">${health.insights.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ul>` : ''}
+      ${appState.healthOpen ? `<div class="health-details">
+        ${healthTable('By searches sent in the previous hour', a.byRate)}
+        ${healthTable('By pause since the previous search', a.byGap)}
+        ${healthTable('By position in a check', a.byPosition)}
+        ${healthTable('By browser session', a.byMode)}
+      </div>` : ''}`;
+  }
+
+  async function loadHealth() {
+    try {
+      appState.health = await api('/api/diagnostics');
+      renderHealth();
+    } catch {
+      // Not signed in yet, or the server is restarting; the next refresh will try again
+    }
+  }
+
+  let healthTimer = null;
+  function queueHealth() {
+    clearTimeout(healthTimer);
+    healthTimer = setTimeout(loadHealth, 800);
+  }
+
   function renderAll() {
     renderProgress();
     renderSummary();
     renderWatches();
+    renderHealth();
     renderHistory();
   }
 
@@ -600,6 +774,7 @@
     appState.state = data.state || appState.state;
     appState.runtime = data.runtime || appState.runtime;
     renderAll();
+    queueHealth();
   }
 
   async function sendTestAlert(feedbackEl = null) {
@@ -639,8 +814,10 @@
 
     $('btnCheckAll').addEventListener('click', async () => {
       try {
-        await api('/api/check-all', { method: 'POST' });
-        showToast('Checking every active watch now');
+        const { runtime } = await api('/api/check-all', { method: 'POST' });
+        appState.runtime = runtime;
+        renderAll();
+        showToast(runtime.siteCooldownUntil > Date.now() ? 'Checks queued until the booking site cooldown ends' : 'Checking every active watch now');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -697,8 +874,10 @@
         } else if (action === 'unbook') {
           await setBooked(id, { nights: [btn.getAttribute('data-night')], booked: false, roomId: btn.getAttribute('data-room-id') });
         } else if (action === 'check') {
-          await api(`/api/watches/${id}/check`, { method: 'POST' });
-          showToast(`Checking “${watch.name}”`);
+          const { runtime } = await api(`/api/watches/${id}/check`, { method: 'POST' });
+          appState.runtime = runtime;
+          renderAll();
+          showToast(runtime.siteCooldownUntil > Date.now() ? 'Check queued until the booking site cooldown ends' : `Checking “${watch.name}”`);
         } else if (action === 'toggle') {
           await api(`/api/watches/${id}`, { method: 'PUT', body: JSON.stringify({ ...watch, enabled: !watch.enabled }) });
           showToast(watch.enabled ? `Paused “${watch.name}”` : `Resumed “${watch.name}”`);
@@ -798,22 +977,31 @@
       if (es.readyState === EventSource.CLOSED) setTimeout(connectEvents, 5000);
     });
     es.addEventListener('progress', e => {
-      appState.runtime.running = JSON.parse(e.data);
+      const progress = JSON.parse(e.data);
+      appState.runtime.running = progress;
+      if (progress) appState.runtime.queue = appState.runtime.queue.filter(id => id !== progress.watchId);
       renderProgress();
       renderWatches();
     });
     es.addEventListener('watchError', e => {
       const data = JSON.parse(e.data);
-      const { watchId, ...failure } = data;
+      const { watchId, nextRunAt, siteCooldownUntil, openings, ...failure } = data;
+      appState.runtime.nextRunAt[watchId] = nextRunAt;
+      appState.runtime.siteCooldownUntil = siteCooldownUntil;
+      if (openings) appState.state.openings = { ...appState.state.openings, [watchId]: openings };
       appState.state.watchErrors = { ...appState.state.watchErrors, [watchId]: failure };
-      renderWatches();
+      renderAll();
+      queueHealth();
     });
     es.addEventListener('watchResult', e => {
       const data = JSON.parse(e.data);
       appState.state.watchResults[data.watchId] = data.result;
+      if (data.openings) appState.state.openings = { ...appState.state.openings, [data.watchId]: data.openings };
       if (appState.state.watchErrors) delete appState.state.watchErrors[data.watchId];
       if (data.nextRunAt) appState.runtime.nextRunAt[data.watchId] = data.nextRunAt;
+      appState.runtime.siteCooldownUntil = data.siteCooldownUntil;
       renderAll();
+      queueHealth();
     });
     es.addEventListener('configChanged', e => {
       const data = JSON.parse(e.data);
@@ -845,6 +1033,11 @@
 
   updateBrowserNotificationUI();
   bindEvents();
+  $('healthContainer').addEventListener('click', e => {
+    if (!e.target.closest('[data-action="toggle-health"]')) return;
+    appState.healthOpen = !appState.healthOpen;
+    renderHealth();
+  });
 
   // Load protected data only after sign-in, then honor a deep link if one was opened
   window.addEventListener('hashchange', () => {

@@ -2,6 +2,7 @@ const express = require('express');
 const path = require('path');
 const {
   PROPERTIES,
+  DATA_DIR,
   loadConfig,
   saveConfig,
   loadState,
@@ -13,6 +14,8 @@ const {
 const { roomsFullyBooked } = require('./filter');
 const { YosemiteScraper } = require('./scraper');
 const { WatchScheduler } = require('./scheduler');
+const { RequestLog, analyze, insights } = require('./request-log');
+const { Pacer } = require('./pacer');
 const { dispatchAlerts } = require('./notifier');
 const { registerAuthRoutes, requireAuth } = require('./auth');
 
@@ -35,12 +38,15 @@ function broadcast(event, data) {
   }
 }
 
-const scraper = new YosemiteScraper();
+const requestLog = new RequestLog({ file: path.join(DATA_DIR, 'requests.jsonl') });
+const pacer = new Pacer({ getState: () => state, log: requestLog });
+const scraper = new YosemiteScraper({ pacer });
 const scheduler = new WatchScheduler({
   scraper,
   getConfig: () => config,
   getState: () => state,
-  broadcast
+  broadcast,
+  pacer
 });
 
 const app = express();
@@ -64,10 +70,17 @@ app.get('/api/state', requireAuth, (req, res) => {
     state: {
       watchResults: state.watchResults,
       watchErrors: state.watchErrors,
-      alertHistory: state.alertHistory
+      alertHistory: state.alertHistory,
+      openings: state.openings
     },
     runtime: scheduler.getRuntimeStatus()
   });
+});
+
+// How the booking site has treated us, and how we're adapting
+app.get('/api/diagnostics', requireAuth, (req, res) => {
+  const analysis = analyze(requestLog.entries, Date.now());
+  res.json({ pacing: pacer.snapshot(), analysis, insights: insights(analysis), cooldownUntil: state.siteCooldown?.until || 0 });
 });
 
 // Live SSE stream
@@ -124,8 +137,8 @@ app.put('/api/watches/:id', requireAuth, (req, res) => {
     const updated = validateWatchInput(req.body, req.params.id, config.watches[idx]);
     config.watches[idx] = updated;
     saveConfig(config);
-    // Clear previous seenKeys if criteria changed so new matches trigger alerts cleanly
-    delete state.seenKeys[updated.id];
+    // A changed watch starts with a clean memory so new openings alert cleanly
+    delete state.openings[updated.id];
     saveState(state);
     scheduler.syncSchedules();
     if (updated.enabled && req.body.checkImmediately) {
@@ -193,7 +206,7 @@ app.delete('/api/watches/:id', requireAuth, (req, res) => {
   }
   delete state.watchResults[req.params.id];
   delete state.watchErrors[req.params.id];
-  delete state.seenKeys[req.params.id];
+  delete state.openings[req.params.id];
   saveConfig(config);
   saveState(state);
   scheduler.syncSchedules();

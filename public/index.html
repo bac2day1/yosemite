@@ -176,7 +176,7 @@
         <div class="section-head">
           <div>
             <h2 class="h2">Your watches</h2>
-            <p class="help">Each watch checks all Yosemite lodging one night at a time and shows only openings at the properties you choose.</p>
+            <p class="help">Each watch checks all Yosemite lodging one night at a time and shows only openings at the properties you choose. If Yosemite declines a search, all checks wait before trying again.</p>
           </div>
           <div class="section-tools">
             <ul class="legend" aria-label="Legend">
@@ -189,6 +189,16 @@
         </div>
 
         <div id="watchesContainer" class="watches"></div>
+
+        <section class="health" aria-label="Booking-site health">
+          <div class="section-head">
+            <div>
+              <h2 class="h2">Booking-site health</h2>
+              <p class="help">How Yosemite’s site has answered our searches, and how we’re adjusting to avoid being declined.</p>
+            </div>
+          </div>
+          <div id="healthContainer" class="health-card"></div>
+        </section>
 
         <section class="history">
           <div class="section-head">
@@ -499,6 +509,7 @@
   <script src="/scenes.js"></script>
   <script src="/dialogs.js"></script>
   <script src="/auth-ui.js"></script>
+  <script src="/openings.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

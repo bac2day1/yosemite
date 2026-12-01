@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { migrateOpenings } = require('./history');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
@@ -102,7 +103,7 @@ function createDefaultState() {
     watchResults: {},
     watchErrors: {},
     alertHistory: [],
-    seenKeys: {}
+    openings: {}
   };
 }
 
@@ -143,11 +144,15 @@ function loadState() {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const watchResults = raw.watchResults || {};
+    const watchErrors = raw.watchErrors || {};
     return {
-      watchResults: raw.watchResults || {},
-      watchErrors: raw.watchErrors || {},
+      watchResults,
+      watchErrors,
       alertHistory: Array.isArray(raw.alertHistory) ? raw.alertHistory : [],
-      seenKeys: raw.seenKeys || {}
+      openings: raw.openings || migrateOpenings(watchResults, watchErrors),
+      siteCooldown: raw.siteCooldown,
+      pacing: raw.pacing
     };
   } catch {
     return createDefaultState();

@@ -139,7 +139,99 @@ test('April 14–16 sends exactly two all-lodging searches and keeps rooms under
   assert.equal(result.errors.length, 1);
 
   searches.length = 0;
-  const singleProperty = await scraper.checkWatch({ ...watch, properties: ['Y'], matchMode: 'full', checkOut: '2027-04-15' });
-  assert.deepEqual(searches.map(s => s.propertyCode), ['_ALLPROPS_']);
+  const singleProperty = await scraper.checkWatch({ ...watch, properties: ['Y'], checkOut: '2027-04-15' });
+  assert.deepEqual(searches, [], 'the same night and guests are answered from the search just made');
   assert.deepEqual(singleProperty.matches.map(m => m.propertyCode), ['Y']);
+
+  scraper.cache.clear();
+  await scraper.checkWatch({ ...watch, properties: ['Y'], checkOut: '2027-04-15' });
+  assert.deepEqual(searches.map(s => s.propertyCode), ['_ALLPROPS_']);
+});
+
+function scriptedScraper({ pacer, rooms = () => [] } = {}) {
+  const scraper = new YosemiteScraper({ pacer });
+  const created = { contexts: 0, closed: 0 };
+  scraper.ensureBrowser = async () => ({
+    newContext: async () => {
+      created.contexts += 1;
+      return { async addInitScript() {}, async close() { created.closed += 1; } };
+    }
+  });
+  scraper.createConfiguredPage = async () => ({});
+  scraper.searched = [];
+  scraper.searchOnce = async (_page, search) => {
+    scraper.searched.push(search.checkIn);
+    return rooms(search);
+  };
+  return { scraper, created };
+}
+
+function fakePacer({ budget = Infinity, mode = 'fresh' } = {}) {
+  const pacer = {
+    left: budget,
+    recorded: [],
+    finished: 0,
+    budgetLeft() { return pacer.left; },
+    nextGapMs: () => 0,
+    startRun: () => ({ id: 'run', mode }),
+    record(entry) { pacer.recorded.push(entry); pacer.left -= 1; },
+    finishRun() { pacer.finished += 1; }
+  };
+  return pacer;
+}
+
+test('a short budget searches the most-needed, longest-unchecked nights first and defers the rest without calling them failures', async () => {
+  const pacer = fakePacer({ budget: 2 });
+  const { scraper } = scriptedScraper({ pacer });
+  const watch = {
+    id: 'w1', checkIn: '2027-06-07', checkOut: '2027-06-10', properties: ['Y'],
+    roomSlots: [
+      { id: 'a', adults: 2, children: 2, bookedNights: ['2027-06-08'] },
+      { id: 'b', adults: 2, children: 2, bookedNights: [] }
+    ]
+  };
+
+  const result = await scraper.checkWatch(watch, null, { lastCheckedAt: { '2-2|2027-06-09': '2027-06-01T00:00:00Z' } });
+
+  assert.deepEqual(scraper.searched, ['2027-06-07', '2027-06-09'], 'June 8 is needed by one room only, and June 9 was checked more recently than June 7');
+  assert.equal(result.parties[0].segmentStatus.Y['2027-06-08:2027-06-09'].status, 'skipped');
+  assert.equal(result.errors.length, 0);
+  assert.equal(result.budgetStopped, true);
+  assert.deepEqual(pacer.recorded.map(r => [r.outcome, r.night]), [['ok', '2027-06-07'], ['ok', '2027-06-09']]);
+  assert.equal(pacer.finished, 1);
+});
+
+test('an empty budget at the start sends nothing and says so', async () => {
+  const { scraper } = scriptedScraper({ pacer: fakePacer({ budget: 0 }) });
+  await assert.rejects(scraper.checkWatch({ id: 'w1', checkIn: '2027-06-07', checkOut: '2027-06-08', properties: ['Y'], roomSlots: [{ id: 'a', adults: 2, children: 2, bookedNights: [] }] }), { code: 'BUDGET' });
+  assert.deepEqual(scraper.searched, []);
+});
+
+test('every live search is reported to the pacer with how it ended', async () => {
+  const pacer = fakePacer();
+  const { scraper } = scriptedScraper({ pacer });
+  scraper.searchOnce = async () => { throw Object.assign(new Error('Action not allowed'), { code: 'SITE_REJECTED' }); };
+  const watch = { id: 'w1', checkIn: '2027-06-07', checkOut: '2027-06-09', properties: ['Y'], roomSlots: [{ id: 'a', adults: 2, children: 2, bookedNights: [] }] };
+
+  await assert.rejects(scraper.checkWatch(watch), { code: 'SITE_REJECTED' });
+
+  assert.deepEqual(pacer.recorded.map(r => r.outcome), ['declined'], 'the round stops at the first decline');
+});
+
+test('a reused browser session is kept between runs, a fresh one is closed each time', async () => {
+  const watch = { id: 'w1', checkIn: '2027-06-07', checkOut: '2027-06-08', properties: ['Y'], roomSlots: [{ id: 'a', adults: 2, children: 2, bookedNights: [] }] };
+
+  const warm = scriptedScraper({ pacer: fakePacer({ mode: 'warm' }) });
+  await warm.scraper.checkWatch(watch);
+  warm.scraper.cache.clear();
+  await warm.scraper.checkWatch(watch);
+  assert.equal(warm.created.contexts, 1);
+  assert.equal(warm.created.closed, 0);
+
+  const fresh = scriptedScraper({ pacer: fakePacer({ mode: 'fresh' }) });
+  await fresh.scraper.checkWatch(watch);
+  fresh.scraper.cache.clear();
+  await fresh.scraper.checkWatch(watch);
+  assert.equal(fresh.created.contexts, 2);
+  assert.equal(fresh.created.closed, 2);
 });
