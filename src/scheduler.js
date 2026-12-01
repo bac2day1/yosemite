@@ -60,8 +60,9 @@ class WatchScheduler {
     }
   }
 
-  enqueueWatch(watchId, { priority = false } = {}) {
-    if (this.running && this.running.watchId === watchId) {
+  /** Adds a watch to the next round. `start: false` lets callers queue several before one round begins. */
+  enqueueWatch(watchId, { priority = false, start = true } = {}) {
+    if (this.running?.dueIds?.includes(watchId)) {
       return false;
     }
     if (this.queue.includes(watchId)) {
@@ -72,7 +73,7 @@ class WatchScheduler {
     } else {
       this.queue.push(watchId);
     }
-    this.processQueue();
+    if (start) this.processQueue();
     return true;
   }
 
@@ -81,9 +82,10 @@ class WatchScheduler {
     let count = 0;
     for (const w of cfg.watches) {
       if (w.enabled) {
-        if (this.enqueueWatch(w.id)) count += 1;
+        if (this.enqueueWatch(w.id, { start: false })) count += 1;
       }
     }
+    this.processQueue();
     return count;
   }
 
@@ -95,7 +97,7 @@ class WatchScheduler {
       const due = this.nextRunAt[w.id] || 0;
       if (now >= due) {
         this.nextRunAt[w.id] = now + w.intervalMinutes * 60 * 1000;
-        this.enqueueWatch(w.id);
+        this.enqueueWatch(w.id, { start: false });
       }
     }
     this.processQueue();
@@ -131,23 +133,33 @@ class WatchScheduler {
     else state.siteCooldown = { until: 0, delayMs };
   }
 
+  /**
+   * One round: every watch that is due is checked together, and every other active watch rides along,
+   * taking whatever the due watches' searches already found for its nights. Yosemite is asked once
+   * for each distinct night and guest group, however many watches want it.
+   */
   async processQueue() {
     if (this.running || this.queue.length === 0) return;
     const state = this.getState();
     if (Date.now() < state.siteCooldown?.until) return;
     if (this.pacer && this.pacer.budgetLeft() <= 0) return;
 
-    const watchId = this.queue.shift();
     const cfg = this.getConfig();
-    const watch = cfg.watches.find(w => w.id === watchId);
-    if (!watch) {
-      this.processQueue();
-      return;
-    }
+    const due = this.queue.splice(0).map(id => cfg.watches.find(w => w.id === id)).filter(Boolean);
+    if (due.length === 0) return;
+    const dueIds = new Set(due.map(w => w.id));
+    const riders = cfg.watches.filter(w => w.enabled && !dueIds.has(w.id));
+    const everyone = [...due, ...riders];
+    const names = ids => {
+      const first = cfg.watches.find(w => w.id === ids[0])?.name || '';
+      return ids.length > 1 ? `${first} + ${ids.length - 1} more` : first;
+    };
 
     this.running = {
-      watchId: watch.id,
-      watchName: watch.name,
+      watchId: due[0].id,
+      watchIds: due.map(w => w.id),
+      dueIds: [...dueIds],
+      watchName: names(due.map(w => w.id)),
       step: 0,
       totalSteps: 0,
       propertyName: '',
@@ -156,67 +168,40 @@ class WatchScheduler {
     };
     this.broadcast('progress', this.running);
 
-    const entry = ensureEntry(state, watch);
+    const entries = new Map(everyone.map(w => [w.id, ensureEntry(state, w)]));
+    let batch;
     try {
-      const result = await this.scraper.checkWatch(watch, progress => {
-        this.running = {
-          ...this.running,
-          ...progress
-        };
-        this.broadcast('progress', this.running);
-      }, { lastCheckedAt: entry.checked });
-
-      const now = Date.now();
-      const rejected = result.errors.some(error => error.code === 'SITE_REJECTED');
-      const answered = result.parties.some(party => Object.values(party.segmentStatus || {}).some(
-        byNight => Object.values(byNight).some(seg => seg.status !== 'error' && seg.status !== 'skipped')));
-      if (rejected) this.backOff(watch, state);
-      else if (answered) this.easeCooldown(state);
-
-      // Remember what was found, what failed to re-check, and what has gone; alert on arrivals.
-      // This must see the raw result: skipped nights have no answer yet, so they must not read as "gone".
-      const { arrivals } = applyCheck(entry, result, new Date(now).toISOString());
-      prune(entry, now);
-
-      carryForwardSkipped(state.watchResults[watch.id], result);
-      state.watchResults[watch.id] = result;
-      delete state.watchErrors[watch.id];
-
-      if (arrivals.length > 0) {
-        await this.notifyNewMatches(watch, arrivals, state);
-      }
-
-      saveState(state);
-      this.nextRunAt[watch.id] = now + this.jittered(watch.intervalMinutes * 60 * 1000);
-
-      this.broadcast('watchResult', {
-        watchId: watch.id,
-        result,
-        openings: entry,
-        newMatchesCount: arrivals.length,
-        nextRunAt: this.nextRunAt[watch.id],
-        siteCooldownUntil: state.siteCooldown?.until || 0
-      });
+      batch = await this.scraper.checkWatches(
+        everyone.map(w => ({ watch: w, riding: !dueIds.has(w.id), hints: { lastCheckedAt: entries.get(w.id).checked } })),
+        progress => {
+          const { watchIds, ...rest } = progress;
+          this.running = { ...this.running, ...rest, watchIds, watchName: names(watchIds) };
+          this.broadcast('progress', this.running);
+        }
+      );
     } catch (err) {
-      if (err.code === 'BUDGET') {
-        // Nothing was sent, so nothing changed; wait for the hourly budget to free up
-        this.nextRunAt[watch.id] = Math.max(Date.now() + MIN_SITE_COOLDOWN_MS, this.pacer?.budgetResumeAt() || 0);
-        return;
+      // The round itself failed (browser, site offline): the due watches share the failure, riders were never asked
+      batch = { outcomes: new Map(due.map(w => [w.id, { error: err }])), rejected: false, answered: false };
+    }
+
+    try {
+      const now = Date.now();
+      const outcomes = batch.outcomes;
+      const rejected = batch.rejected || [...outcomes.values()].some(o =>
+        o.error?.code === 'SITE_REJECTED' || o.result?.errors.some(e => e.code === 'SITE_REJECTED'));
+
+      // One decline pauses everything once, however many watches were in the round
+      if (rejected) this.backOff(due.reduce((a, b) => (b.intervalMinutes > a.intervalMinutes ? b : a)), state);
+      else if (batch.answered) this.easeCooldown(state);
+
+      for (const watch of everyone) {
+        const outcome = outcomes.get(watch.id);
+        if (!outcome || outcome.untouched) continue;
+        const isDue = dueIds.has(watch.id);
+        const entry = entries.get(watch.id);
+        if (outcome.error) await this.applyFailure(watch, outcome.error, state, entry, isDue);
+        else await this.applyResult(watch, outcome, state, entry, isDue, now);
       }
-      console.error(`[scheduler] Check failed for "${watch.name}":`, err.message);
-      const failure = { message: String(err.message || 'Check failed').split('\n')[0].slice(0, 240), at: new Date().toISOString() };
-      if (err.code === 'SITE_REJECTED') {
-        failure.code = err.code;
-        this.nextRunAt[watch.id] = this.backOff(watch, state);
-      } else {
-        this.nextRunAt[watch.id] = Date.now() + Math.min(watch.intervalMinutes, 5) * 60 * 1000;
-      }
-      markUnverified(entry, failure.at);
-      state.watchErrors[watch.id] = failure;
-      saveState(state);
-      this.broadcast('watchError', {
-        watchId: watch.id, ...failure, openings: entry, nextRunAt: this.nextRunAt[watch.id], siteCooldownUntil: state.siteCooldown?.until || 0
-      });
     } finally {
       this.running = null;
       this.broadcast('progress', null);
@@ -224,6 +209,56 @@ class WatchScheduler {
     }
   }
 
+  /** A check finished with answers: remember what was found, alert on arrivals, and schedule the next check. */
+  async applyResult(watch, { result, covered }, state, entry, isDue, now) {
+    // This must see the raw result: skipped nights have no answer yet, so they must not read as "gone".
+    const { arrivals } = applyCheck(entry, result, new Date(now).toISOString());
+    prune(entry, now);
+
+    carryForwardSkipped(state.watchResults[watch.id], result);
+    state.watchResults[watch.id] = result;
+    delete state.watchErrors[watch.id];
+
+    if (arrivals.length > 0) {
+      await this.notifyNewMatches(watch, arrivals, state);
+    }
+
+    saveState(state);
+    // A watch that rode along is only rescheduled if the round covered everything it needs
+    if (isDue || covered) this.nextRunAt[watch.id] = now + this.jittered(watch.intervalMinutes * 60 * 1000);
+
+    this.broadcast('watchResult', {
+      watchId: watch.id,
+      result,
+      openings: entry,
+      newMatchesCount: arrivals.length,
+      nextRunAt: this.nextRunAt[watch.id],
+      siteCooldownUntil: state.siteCooldown?.until || 0
+    });
+  }
+
+  /** A check finished without usable answers: nothing found can be confirmed any more, but nothing is called gone. */
+  async applyFailure(watch, err, state, entry, isDue) {
+    if (err.code === 'BUDGET') {
+      // Nothing was sent, so nothing changed; wait for the hourly budget to free up
+      if (isDue) this.nextRunAt[watch.id] = Math.max(Date.now() + MIN_SITE_COOLDOWN_MS, this.pacer?.budgetResumeAt() || 0);
+      return;
+    }
+    console.error(`[scheduler] Check failed for "${watch.name}":`, err.message);
+    const failure = { message: String(err.message || 'Check failed').split('\n')[0].slice(0, 240), at: new Date().toISOString() };
+    if (err.code === 'SITE_REJECTED') {
+      failure.code = err.code;
+      if (isDue) this.nextRunAt[watch.id] = state.siteCooldown?.until || Date.now() + MIN_SITE_COOLDOWN_MS;
+    } else if (isDue) {
+      this.nextRunAt[watch.id] = Date.now() + Math.min(watch.intervalMinutes, 5) * 60 * 1000;
+    }
+    markUnverified(entry, failure.at);
+    state.watchErrors[watch.id] = failure;
+    saveState(state);
+    this.broadcast('watchError', {
+      watchId: watch.id, ...failure, openings: entry, nextRunAt: this.nextRunAt[watch.id], siteCooldownUntil: state.siteCooldown?.until || 0
+    });
+  }
   async notifyNewMatches(watch, arrivals, state) {
     const cfg = this.getConfig();
     const multiRoom = (watch.roomSlots || []).length > 1;

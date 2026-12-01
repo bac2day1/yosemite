@@ -1,6 +1,7 @@
 const { chromium } = require('playwright');
 const { PROPERTIES } = require('./config');
-const { buildDateSegments, roomMatchesWatch, toUsDate, parsePrice, groupRoomParties, bookedInAllRooms, OUTAGE_PATTERN, detectSiteOutage } = require('./filter');
+const { roomMatchesWatch, toUsDate, parsePrice, OUTAGE_PATTERN, detectSiteOutage } = require('./filter');
+const { ALL_LODGING, searchKey, paramsFor, planWatch, planSearches } = require('./planner');
 
 /** Thrown when Yosemite's reservation site is down. Aborts the whole check instead of timing out segment by segment. */
 class SiteOfflineError extends Error {
@@ -27,7 +28,6 @@ class BudgetExhaustedError extends Error {
 
 const SEARCH_LANDING_URL = 'https://reservations.ahlsmsworld.com/Yosemite/Plan-Your-Trip/Accommodations/Yosemite-Valley-Lodge';
 const SEARCH_RESULT_DATE = new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeZone: 'UTC' });
-const ALL_LODGING = { code: '_ALLPROPS_', name: 'All Yosemite Lodging' };
 const PROPERTIES_BY_NAME = new Map(Object.values(PROPERTIES).map(prop => [prop.name.toLowerCase(), prop]));
 const SEARCH_COOLDOWN_MS = 5000;
 const SEARCH_CACHE_MS = 2 * 60 * 1000; // watches asking about the same night and guests share one search
@@ -280,25 +280,11 @@ class YosemiteScraper {
     });
   }
 
-  /** Most-needed nights first (nights booked in every room are already dropped), then whichever was checked longest ago. */
-  prioritize(party, segments, lastCheckedAt = {}) {
-    const needed = night => party.slots.filter(slot => !(slot.bookedNights || []).includes(night)).length;
-    const checked = seg => lastCheckedAt[`${party.key}|${seg.checkIn}`] || '';
-    return [...segments].sort((a, b) =>
-      needed(b.checkIn) - needed(a.checkIn)
-      || checked(a).localeCompare(checked(b))
-      || a.checkIn.localeCompare(b.checkIn));
-  }
-
-  searchKey({ checkIn, checkOut, rooms, adults, children }) {
-    return [checkIn, checkOut, rooms, adults, children].join('|');
-  }
-
   cachedSearch(params) {
-    const hit = this.cache.get(this.searchKey(params));
+    const hit = this.cache.get(searchKey(params));
     if (!hit) return null;
     if (Date.now() - hit.at >= SEARCH_CACHE_MS) {
-      this.cache.delete(this.searchKey(params));
+      this.cache.delete(searchKey(params));
       return null;
     }
     return hit.rooms.map(room => ({ ...room }));
@@ -311,7 +297,7 @@ class YosemiteScraper {
     try {
       const rooms = await this.searchOnce(page, params);
       this.pacer?.record({ outcome: 'ok', startedAt: this.submittedAt ?? began, night: params.checkIn });
-      this.cache.set(this.searchKey(params), { at: Date.now(), rooms });
+      this.cache.set(searchKey(params), { at: Date.now(), rooms });
       return rooms.map(room => ({ ...room }));
     } catch (err) {
       this.pacer?.record({ outcome: outcomeOf(err), startedAt: this.submittedAt ?? began, night: params.checkIn });
@@ -320,150 +306,70 @@ class YosemiteScraper {
   }
 
   /**
-   * Search all lodging once per unbooked night and guest group, then filter the results.
+   * Checks every watch in one go. `entries` are { watch, hints, riding }: due watches ask for their
+   * nights, riding watches only take what those searches already found (see planner.js).
+   * Returns { outcomes: Map<watchId, { result, covered } | { error } | { untouched }>, rejected, answered }.
    * `hints.lastCheckedAt` ({ "party|night": iso }) lets the stalest nights go first when the budget runs short.
    */
-  async checkWatch(watch, onProgress, hints = {}) {
-    // Each distinct group of guests is its own search (always for one room); identical rooms share it
-    const plans = groupRoomParties(watch.roomSlots).map(party => ({
-      party,
-      segments: this.prioritize(party, buildDateSegments(watch.checkIn, watch.checkOut, bookedInAllRooms(party.slots)), hints.lastCheckedAt)
-    }));
-    const multipleParties = plans.length > 1;
-    const properties = watch.properties.map(code => PROPERTIES[code]).filter(Boolean);
-    if (!properties.length) throw new Error('No supported lodging properties are selected for this watch.');
-    const totalSteps = plans.reduce((sum, plan) => sum + plan.segments.length, 0);
-    let completedSteps = 0;
+  async checkWatches(entries, onProgress) {
+    const outcomes = new Map();
+    const jobs = [];
+    for (const entry of entries) {
+      const job = planWatch(entry);
+      if (!job.properties.length) outcomes.set(job.watch.id, { error: new Error('No supported lodging properties are selected for this watch.') });
+      else jobs.push(job);
+    }
+    const ordered = planSearches(jobs);
+
+    const answers = new Map(); // search key -> { rooms } | { error, synthetic } | { skipped }
+    let stopped = null; // 'declined' | 'budget'
+    let step = 0;
+    let answered = false;
 
     const run = this.pacer?.startRun();
     const session = await this.openSession(run?.mode || 'fresh');
     let healthy = true;
-
-    const matches = [];
-    const partyResults = [];
-    let stopped = null; // 'declined' | 'budget'
-
     try {
       const { page } = session;
-
-      for (const { party, segments } of plans) {
-        const partyResult = {
-          key: party.key,
-          adults: party.adults,
-          children: party.children,
-          roomIds: party.slots.map(slot => slot.id),
-          segments,
-          segmentStatus: {}, // { [propertyCode]: { [checkIn:checkOut]: { status, matchCount, excludedCount, rooms } } }
-          excludedCountByProperty: {},
-          errors: []
-        };
-        partyResults.push(partyResult);
-        const guests = multipleParties ? ` (${party.adults} adults, ${party.children} kids)` : '';
-
-        for (const prop of properties) {
-          partyResult.segmentStatus[prop.code] = {};
-          partyResult.excludedCountByProperty[prop.code] = 0;
-        }
-
-        for (const seg of segments) {
-          const segKey = `${seg.checkIn}:${seg.checkOut}`;
-          const segment = { kind: seg.kind, label: seg.label, checkIn: seg.checkIn, checkOut: seg.checkOut };
-          const mark = (status, message) => {
-            for (const { code } of properties) {
-              partyResult.segmentStatus[code][segKey] = {
-                ...segment, status, matchCount: 0, excludedCount: 0, error: message, rooms: []
-              };
-            }
-          };
-          const params = {
-            propertyCode: ALL_LODGING.code,
-            checkIn: seg.checkIn,
-            checkOut: seg.checkOut,
-            rooms: 1,
-            adults: party.adults,
-            children: party.children
-          };
-
-          let rawRooms = this.cachedSearch(params);
-          if (!stopped && !rawRooms && this.pacer && this.pacer.budgetLeft() <= 0) stopped = 'budget';
+      for (const search of ordered) {
+        let rooms = this.cachedSearch(search.params);
+        if (!rooms) {
+          if (!stopped && this.pacer && this.pacer.budgetLeft() <= 0) stopped = 'budget';
           if (stopped === 'declined') {
-            mark('error', 'Not checked because Yosemite declined an earlier search.');
+            answers.set(search.key, { error: new Error('Not checked because Yosemite declined an earlier search.'), synthetic: true });
             continue;
           }
           if (stopped === 'budget') {
-            mark('skipped', 'Not checked yet: the hourly search budget is used up.');
+            answers.set(search.key, { skipped: true });
             continue;
           }
+        }
 
-          completedSteps += 1;
-          if (typeof onProgress === 'function') {
-            onProgress({
-              watchId: watch.id,
-              step: completedSteps,
-              totalSteps,
-              propertyCode: ALL_LODGING.code,
-              propertyName: ALL_LODGING.name,
-              segmentLabel: seg.label + guests
-            });
-          }
+        step += 1;
+        if (typeof onProgress === 'function') {
+          const guests = search.multiParty ? ` (${search.params.adults} adults, ${search.params.children} kids)` : '';
+          onProgress({
+            step,
+            totalSteps: ordered.length,
+            propertyCode: ALL_LODGING.code,
+            propertyName: ALL_LODGING.name,
+            segmentLabel: search.segment.label + guests,
+            watchIds: [...search.watchIds]
+          });
+        }
 
-          try {
-            rawRooms = rawRooms || await this.search(page, params);
-          } catch (err) {
-            if (err.code === 'SITE_OFFLINE') throw err;
-            if (err.code === 'SITE_REJECTED') stopped = 'declined';
-            partyResult.errors.push({
-              propertyCode: ALL_LODGING.code,
-              propertyName: ALL_LODGING.name,
-              segmentLabel: seg.label,
-              message: err.message,
-              code: err.code
-            });
-            mark('error', err.message);
-            continue;
-          }
-
-          for (const { code: propCode } of properties) {
-            const matchedRooms = [];
-            let excludedCount = 0;
-            for (const room of rawRooms) {
-              if (room.propertyCode !== propCode) continue;
-              if (roomMatchesWatch(room, watch).matched) {
-                matchedRooms.push(room);
-                matches.push({
-                  key: `${watch.id}|${party.key}|${propCode}|${seg.checkIn}|${seg.checkOut}|${room.roomName}`,
-                  watchId: watch.id,
-                  watchName: watch.name,
-                  partyKey: party.key,
-                  adults: party.adults,
-                  children: party.children,
-                  propertyCode: propCode,
-                  propertyName: room.propertyName,
-                  roomName: room.roomName,
-                  priceText: room.priceText,
-                  pricePerNight: room.pricePerNight,
-                  description: room.description,
-                  bookingUrl: room.bookingUrl,
-                  segmentKind: seg.kind,
-                  segmentLabel: seg.label,
-                  checkIn: seg.checkIn,
-                  checkOut: seg.checkOut,
-                  nights: seg.nights
-                });
-              } else {
-                excludedCount += 1;
-              }
-            }
-
-            partyResult.excludedCountByProperty[propCode] += excludedCount;
-            partyResult.segmentStatus[propCode][segKey] = {
-              ...segment,
-              status: matchedRooms.length > 0 ? 'available' : 'sold_out',
-              matchCount: matchedRooms.length,
-              excludedCount,
-              rooms: matchedRooms
-            };
-          }
+        if (rooms) {
+          answers.set(search.key, { rooms });
+          answered = true;
+          continue;
+        }
+        try {
+          answers.set(search.key, { rooms: await this.search(page, search.params) });
+          answered = true;
+        } catch (err) {
+          if (err.code === 'SITE_OFFLINE') throw err;
+          if (err.code === 'SITE_REJECTED') stopped = 'declined';
+          answers.set(search.key, { error: err });
         }
       }
     } catch (err) {
@@ -474,22 +380,142 @@ class YosemiteScraper {
       await this.endSession(session, healthy);
     }
 
-    const errors = partyResults.flatMap(p => p.errors);
-    if (completedSteps === 0) throw new BudgetExhaustedError();
-    if (errors.length > 0 && errors.length === completedSteps) {
-      if (stopped === 'declined') throw new SiteRejectedError();
-      const { propertyName, message } = errors[0];
-      throw new Error(`Yosemite returned no usable search results. ${propertyName}: ${message}`);
+    for (const job of jobs) outcomes.set(job.watch.id, this.distribute(job, answers, stopped));
+    return { outcomes, rejected: stopped === 'declined', answered };
+  }
+
+  /** Teases one watch's rooms, properties and filters out of the shared answers. */
+  distribute(job, answers, stopped) {
+    const { watch, properties, plans } = job;
+    const matches = [];
+    const partyResults = [];
+    let ok = 0;
+    let failed = 0;
+    let skipped = 0;
+    let rejectedHere = false;
+    let firstError = null;
+
+    for (const { party, segments } of plans) {
+      const partyResult = {
+        key: party.key,
+        adults: party.adults,
+        children: party.children,
+        roomIds: party.slots.map(slot => slot.id),
+        segments,
+        segmentStatus: {}, // { [propertyCode]: { [checkIn:checkOut]: { status, matchCount, excludedCount, rooms } } }
+        excludedCountByProperty: {},
+        errors: []
+      };
+      partyResults.push(partyResult);
+      for (const prop of properties) {
+        partyResult.segmentStatus[prop.code] = {};
+        partyResult.excludedCountByProperty[prop.code] = 0;
+      }
+
+      for (const seg of segments) {
+        const segKey = `${seg.checkIn}:${seg.checkOut}`;
+        const segment = { kind: seg.kind, label: seg.label, checkIn: seg.checkIn, checkOut: seg.checkOut };
+        const mark = (status, message) => {
+          for (const { code } of properties) {
+            partyResult.segmentStatus[code][segKey] = {
+              ...segment, status, matchCount: 0, excludedCount: 0, error: message, rooms: []
+            };
+          }
+        };
+        const answer = answers.get(searchKey(paramsFor(party, seg)));
+
+        if (!answer || answer.skipped) {
+          skipped += 1;
+          mark('skipped', answer ? 'Not checked yet: the hourly search budget is used up.' : 'Waiting for this watch’s own turn.');
+          continue;
+        }
+        if (answer.error) {
+          failed += 1;
+          firstError = firstError || answer.error;
+          if (answer.synthetic || answer.error.code === 'SITE_REJECTED') rejectedHere = true;
+          if (!answer.synthetic) {
+            partyResult.errors.push({
+              propertyCode: ALL_LODGING.code,
+              propertyName: ALL_LODGING.name,
+              segmentLabel: seg.label,
+              message: answer.error.message,
+              code: answer.error.code
+            });
+          }
+          mark('error', answer.error.message);
+          continue;
+        }
+
+        ok += 1;
+        for (const { code: propCode } of properties) {
+          const matchedRooms = [];
+          let excludedCount = 0;
+          for (const room of answer.rooms) {
+            if (room.propertyCode !== propCode) continue;
+            if (roomMatchesWatch(room, watch).matched) {
+              matchedRooms.push({ ...room });
+              matches.push({
+                key: `${watch.id}|${party.key}|${propCode}|${seg.checkIn}|${seg.checkOut}|${room.roomName}`,
+                watchId: watch.id,
+                watchName: watch.name,
+                partyKey: party.key,
+                adults: party.adults,
+                children: party.children,
+                propertyCode: propCode,
+                propertyName: room.propertyName,
+                roomName: room.roomName,
+                priceText: room.priceText,
+                pricePerNight: room.pricePerNight,
+                description: room.description,
+                bookingUrl: room.bookingUrl,
+                segmentKind: seg.kind,
+                segmentLabel: seg.label,
+                checkIn: seg.checkIn,
+                checkOut: seg.checkOut,
+                nights: seg.nights
+              });
+            } else {
+              excludedCount += 1;
+            }
+          }
+
+          partyResult.excludedCountByProperty[propCode] += excludedCount;
+          partyResult.segmentStatus[propCode][segKey] = {
+            ...segment,
+            status: matchedRooms.length > 0 ? 'available' : 'sold_out',
+            matchCount: matchedRooms.length,
+            excludedCount,
+            rooms: matchedRooms
+          };
+        }
+      }
+    }
+
+    if (ok === 0) {
+      if (failed === 0) return job.riding ? { untouched: true } : { error: new BudgetExhaustedError() };
+      if (rejectedHere) return { error: new SiteRejectedError() };
+      return { error: new Error(`Yosemite returned no usable search results. ${ALL_LODGING.name}: ${firstError.message}`) };
     }
 
     return {
-      watchId: watch.id,
-      checkedAt: new Date().toISOString(),
-      parties: partyResults,
-      matches,
-      errors,
-      budgetStopped: stopped === 'budget'
+      covered: failed === 0 && skipped === 0,
+      result: {
+        watchId: watch.id,
+        checkedAt: new Date().toISOString(),
+        parties: partyResults,
+        matches,
+        errors: partyResults.flatMap(p => p.errors),
+        budgetStopped: stopped === 'budget'
+      }
     };
+  }
+
+  /** One watch on its own: the same planning, with nobody to share searches with. */
+  async checkWatch(watch, onProgress, hints = {}) {
+    const { outcomes } = await this.checkWatches([{ watch, hints }], onProgress);
+    const outcome = outcomes.get(watch.id);
+    if (outcome.error) throw outcome.error;
+    return outcome.result;
   }
 }
 

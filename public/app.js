@@ -396,7 +396,7 @@
     container.innerHTML = watches.map(w => {
       const res = appState.state.watchResults[w.id];
       const openings = openingsFor(w);
-      const isRunning = appState.runtime.running?.watchId === w.id;
+      const isRunning = (appState.runtime.running?.watchIds || []).includes(w.id) || appState.runtime.running?.watchId === w.id;
       const isQueued = appState.runtime.queue.includes(w.id);
       const failure = appState.state.watchErrors?.[w.id];
       const rejected = failure?.code === 'SITE_REJECTED';
@@ -471,7 +471,7 @@
           for (const n of nights) {
             if (bookedAll.has(n)) {
               ordered.push(`<span class="seg booked" title="Booked" aria-label="${escapeHtml(shortDay(n))}: booked">${ico('calendar-check')}${escapeHtml(shortDay(n))}</span>`);
-            } else if (segMap[`${n}:${addDay(n)}`]) {
+            } else if (segMap[`${n}:${addDay(n)}`] && segMap[`${n}:${addDay(n)}`].status !== 'skipped') {
               ordered.push(segPill(segMap[`${n}:${addDay(n)}`], prop));
             }
           }
