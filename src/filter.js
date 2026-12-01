@@ -56,44 +56,16 @@ function roomMatchesWatch(room, watch) {
   return { matched: true, reason: null };
 }
 
-/**
- * Build the list of date windows to query for a watch:
- * - Always includes the full stay (checkIn -> checkOut)
- * - If matchMode === 'both' and stay > 1 night, also includes each individual night
- */
-function buildDateSegments(checkIn, checkOut, matchMode = 'both', bookedNights = []) {
-  const start = new Date(checkIn + 'T00:00:00Z');
-  const end = new Date(checkOut + 'T00:00:00Z');
-  const nights = Math.round((end - start) / 86400000);
-  const booked = new Set(bookedNights || []);
-
-  const segments = [
-    {
-      kind: 'full',
-      label: `Full Stay (${formatShortDate(checkIn)} – ${formatShortDate(checkOut)}, ${nights} ${nights === 1 ? 'night' : 'nights'})`,
-      checkIn,
-      checkOut,
-      nights
-    }
-  ];
-
-  if (matchMode === 'both' && nights > 1) {
-    for (let i = 0; i < nights; i++) {
-      const nStart = addDays(checkIn, i);
-      // Nights already booked elsewhere are no longer worth checking
-      if (booked.has(nStart)) continue;
-      const nEnd = addDays(checkIn, i + 1);
-      segments.push({
-        kind: 'night',
-        label: `Night of ${formatShortDate(nStart)}`,
-        checkIn: nStart,
-        checkOut: nEnd,
-        nights: 1
-      });
-    }
-  }
-
-  return segments;
+/** Search each unbooked night separately; checkout is not a night. */
+function buildDateSegments(checkIn, checkOut, bookedNights = []) {
+  const booked = new Set(bookedNights);
+  return nightsOf(checkIn, checkOut).filter(night => !booked.has(night)).map(night => ({
+    kind: 'night',
+    label: `Night of ${formatShortDate(night)}`,
+    checkIn: night,
+    checkOut: addDays(night, 1),
+    nights: 1
+  }));
 }
 
 function addDays(isoDate, days) {

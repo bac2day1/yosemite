@@ -152,6 +152,7 @@ class WatchScheduler {
     } catch (err) {
       console.error(`[scheduler] Check failed for "${watch.name}":`, err.message);
       const failure = { message: String(err.message || 'Check failed').split('\n')[0].slice(0, 240), at: new Date().toISOString() };
+      if (err.code === 'SITE_REJECTED') failure.code = err.code;
       const state = this.getState();
       state.watchErrors[watch.id] = failure;
       saveState(state);

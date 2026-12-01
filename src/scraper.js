@@ -10,7 +10,18 @@ class SiteOfflineError extends Error {
   }
 }
 
+class SiteRejectedError extends Error {
+  constructor() {
+    super('Yosemite’s booking site declined the automated search. Availability is unknown. We’ll retry automatically.');
+    this.code = 'SITE_REJECTED';
+  }
+}
+
 const SEARCH_LANDING_URL = 'https://reservations.ahlsmsworld.com/Yosemite/Plan-Your-Trip/Accommodations/Yosemite-Valley-Lodge';
+const SEARCH_RESULT_DATE = new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeZone: 'UTC' });
+const ALL_LODGING = { code: '_ALLPROPS_', name: 'All Yosemite Lodging' };
+const PROPERTIES_BY_NAME = new Map(Object.values(PROPERTIES).map(prop => [prop.name.toLowerCase(), prop]));
+const SEARCH_COOLDOWN_MS = 5000;
 
 const BLOCKED_DOMAINS = [
   'google-analytics.com',
@@ -26,6 +37,7 @@ const BLOCKED_DOMAINS = [
 class YosemiteScraper {
   constructor() {
     this.browser = null;
+    this.lastSearchFinishedAt = -Infinity;
   }
 
   async ensureBrowser() {
@@ -69,10 +81,21 @@ class YosemiteScraper {
   }
 
   /**
-   * Perform a single live search on reservations.ahlsmsworld.com for one property and date range.
+   * Perform a single live search for one date range at one or all properties.
    */
-  async searchOnce(page, { propertyCode, checkIn, checkOut, rooms, adults, children }) {
-    const prop = PROPERTIES[propertyCode];
+  async searchOnce(page, search) {
+    const wait = SEARCH_COOLDOWN_MS - (performance.now() - this.lastSearchFinishedAt);
+    if (wait > 0) await page.waitForTimeout(Math.ceil(wait));
+    try {
+      return await this.submitSearch(page, search);
+    } finally {
+      this.lastSearchFinishedAt = performance.now();
+    }
+  }
+
+  async submitSearch(page, { propertyCode, checkIn, checkOut, rooms, adults, children }) {
+    const allLodging = propertyCode === ALL_LODGING.code;
+    const prop = allLodging ? ALL_LODGING : PROPERTIES[propertyCode];
     if (!prop) {
       throw new Error(`Unknown property code: ${propertyCode}`);
     }
@@ -92,23 +115,40 @@ class YosemiteScraper {
     // Wait for loading overlay to clear if present
     await page.locator('.wxa-loading-overlay, .blockUI').waitFor({ state: 'hidden', timeout: 10000 }).catch(() => {});
 
-    // Select property, rooms, adults, children
-    await page.locator('#box-widget_ProductSelection').selectOption({ label: prop.dropdownLabel });
-    await page.waitForTimeout(350);
-    await page.locator('#box-widget_UnitCount').selectOption(String(rooms));
-    await page.locator('#box-widget_Adults').selectOption(String(adults));
-    await page.locator('#box-widget_Children').selectOption(String(children));
+    const form = page.locator('form').filter({ has: page.locator('#box-widget_ProductSelection') });
+    const fields = {
+      ProductSelection: propertyCode,
+      UnitCount: String(rooms),
+      Adults: String(adults),
+      Children: String(children),
+      ArrivalDate: toUsDate(checkIn),
+      DepartureDate: toUsDate(checkOut)
+    };
 
-    // Fill Check-in & Check-out in MM/DD/YYYY format
-    await page.locator('#box-widget_ArrivalDate').fill(toUsDate(checkIn));
-    const departure = page.locator('#box-widget_DepartureDate');
-    await departure.fill(toUsDate(checkOut));
+    await form.locator('#box-widget_ProductSelection').selectOption(fields.ProductSelection);
+    await page.waitForTimeout(350);
+    await form.locator('#box-widget_UnitCount').selectOption(fields.UnitCount);
+    await form.locator('#box-widget_Adults').selectOption(fields.Adults);
+    await form.locator('#box-widget_Children').selectOption(fields.Children);
+
+    await form.locator('#box-widget_ArrivalDate').fill(fields.ArrivalDate);
+    const departure = form.locator('#box-widget_DepartureDate');
+    await departure.fill(fields.DepartureDate);
     await departure.press('Tab');
     await page.waitForTimeout(250);
 
-    // Click Check Availability (or Search)
-    const submitBtn = page.getByRole('button', { name: /Check Availability|Search/i }).first();
-    await submitBtn.click();
+    const invalid = await form.evaluate((element, expected) => {
+      const data = new FormData(element);
+      return Object.entries(expected).filter(([key, value]) => {
+        const values = data.getAll(key);
+        return values.length !== 1 || values[0] !== value;
+      }).map(([key]) => key);
+    }, fields);
+    if (invalid.length) {
+      throw new Error(`Yosemite’s booking form did not keep the requested values: ${invalid.join(', ')}.`);
+    }
+
+    await form.getByRole('button', { name: 'Check Availability', exact: true }).click();
 
     // Wait through PleaseWait -> Results (or detect temporary rejection / outage fast)
     await page.waitForFunction(pattern => {
@@ -125,11 +165,11 @@ class YosemiteScraper {
     const outage = detectSiteOutage(resultText);
     if (outage) throw new SiteOfflineError(outage);
     if (/Action not allowed/i.test(resultText)) {
-      throw new Error('Yosemite reservation site temporarily paused this request; will retry on next cycle.');
+      throw new SiteRejectedError();
     }
 
     // Extract all room cards across all DataTables pages
-    const rawRooms = await page.evaluate((code) => {
+    const rawRooms = await page.evaluate(() => {
       let containers = [];
       try {
         if (window.jQuery && window.jQuery('.dataTable').length && window.jQuery.fn.DataTable) {
@@ -152,35 +192,53 @@ class YosemiteScraper {
         const priceText = panel.querySelector('h3.rate-result-item-price')?.textContent?.trim() || '';
         const description = panel.querySelector('.body-copy')?.textContent?.trim() || '';
         return {
-          propertyCode: code,
           propertyName: propName,
           roomName,
           priceText,
           description
         };
       });
-    }, propertyCode);
+    });
 
-    return rawRooms.map(r => ({
-      ...r,
-      propertyName: r.propertyName || prop.name,
-      pricePerNight: parsePrice(r.priceText),
-      bookingUrl: prop.bookingUrl
-    }));
+    if (rawRooms.length) {
+      const summary = (await page.locator('.panel-search-details .panel-heading h4').allTextContents())
+        .map(text => text.trim());
+      const dateRange = [checkIn, checkOut].map(date => SEARCH_RESULT_DATE.format(new Date(date))).join(' - ');
+      const guests = new RegExp(`^${adults} Adults?, ${children} (?:Child|Children)$`, 'i');
+      if (!summary.includes(prop.name) || !summary.includes(dateRange) || !summary.some(text => guests.test(text))) {
+        throw new Error('Yosemite returned results for a different property, date range, or guest count.');
+      }
+    }
+
+    return rawRooms.flatMap(room => {
+      if (allLodging && !room.propertyName) {
+        throw new Error('Yosemite returned a room without a property name.');
+      }
+      const location = allLodging ? PROPERTIES_BY_NAME.get(room.propertyName.toLowerCase()) : prop;
+      if (!location) return []; // The all-lodging search includes properties the watcher does not track.
+      return [{
+        ...room,
+        propertyCode: location.code,
+        propertyName: location.name,
+        pricePerNight: parsePrice(room.priceText),
+        bookingUrl: location.bookingUrl
+      }];
+    });
   }
 
   /**
-   * Run a complete availability check for one Watch Request across all its
-   * selected properties and date segments (full stay + optional individual nights).
+   * Search all lodging once per unbooked night and guest group, then filter the results.
    */
   async checkWatch(watch, onProgress) {
     // Each distinct group of guests is its own search (always for one room); identical rooms share it
     const plans = groupRoomParties(watch.roomSlots).map(party => ({
       party,
-      segments: buildDateSegments(watch.checkIn, watch.checkOut, watch.matchMode, bookedInAllRooms(party.slots))
+      segments: buildDateSegments(watch.checkIn, watch.checkOut, bookedInAllRooms(party.slots))
     }));
     const multipleParties = plans.length > 1;
-    const totalSteps = plans.reduce((sum, plan) => sum + plan.segments.length, 0) * watch.properties.length;
+    const properties = watch.properties.map(code => PROPERTIES[code]).filter(Boolean);
+    if (!properties.length) throw new Error('No supported lodging properties are selected for this watch.');
+    const totalSteps = plans.reduce((sum, plan) => sum + plan.segments.length, 0);
     let completedSteps = 0;
 
     const browser = await this.ensureBrowser();
@@ -213,99 +271,93 @@ class YosemiteScraper {
         partyResults.push(partyResult);
         const guests = multipleParties ? ` (${party.adults} adults, ${party.children} kids)` : '';
 
-        for (const propCode of watch.properties) {
-          const prop = PROPERTIES[propCode];
-          if (!prop) continue;
-          partyResult.segmentStatus[propCode] = {};
-          partyResult.excludedCountByProperty[propCode] = 0;
+        for (const prop of properties) {
+          partyResult.segmentStatus[prop.code] = {};
+          partyResult.excludedCountByProperty[prop.code] = 0;
+        }
 
-          for (const seg of segments) {
-            completedSteps += 1;
-            if (typeof onProgress === 'function') {
-              onProgress({
-                watchId: watch.id,
-                step: completedSteps,
-                totalSteps,
-                propertyCode: propCode,
-                propertyName: prop.name,
-                segmentLabel: seg.label + guests
-              });
+        for (const seg of segments) {
+          completedSteps += 1;
+          if (typeof onProgress === 'function') {
+            onProgress({
+              watchId: watch.id,
+              step: completedSteps,
+              totalSteps,
+              propertyCode: ALL_LODGING.code,
+              propertyName: ALL_LODGING.name,
+              segmentLabel: seg.label + guests
+            });
+          }
+
+          const segKey = `${seg.checkIn}:${seg.checkOut}`;
+          const segment = { kind: seg.kind, label: seg.label, checkIn: seg.checkIn, checkOut: seg.checkOut };
+          let rawRooms;
+          try {
+            rawRooms = await this.searchOnce(page, {
+              propertyCode: ALL_LODGING.code,
+              checkIn: seg.checkIn,
+              checkOut: seg.checkOut,
+              rooms: 1,
+              adults: party.adults,
+              children: party.children
+            });
+          } catch (err) {
+            if (err.code === 'SITE_OFFLINE') throw err;
+            partyResult.errors.push({
+              propertyCode: ALL_LODGING.code,
+              propertyName: ALL_LODGING.name,
+              segmentLabel: seg.label,
+              message: err.message,
+              code: err.code
+            });
+            for (const { code } of properties) {
+              partyResult.segmentStatus[code][segKey] = {
+                ...segment, status: 'error', matchCount: 0, excludedCount: 0, error: err.message, rooms: []
+              };
             }
+            continue;
+          }
 
-            const segKey = `${seg.checkIn}:${seg.checkOut}`;
-            try {
-              const rawRooms = await this.searchOnce(page, {
-                propertyCode: propCode,
-                checkIn: seg.checkIn,
-                checkOut: seg.checkOut,
-                rooms: 1,
-                adults: party.adults,
-                children: party.children
-              });
-
-              const matchedRooms = [];
-              let excludedCount = 0;
-              for (const room of rawRooms) {
-                const check = roomMatchesWatch(room, watch);
-                if (check.matched) {
-                  matchedRooms.push(room);
-                  matches.push({
-                    key: `${watch.id}|${party.key}|${propCode}|${seg.checkIn}|${seg.checkOut}|${room.roomName}`,
-                    watchId: watch.id,
-                    watchName: watch.name,
-                    partyKey: party.key,
-                    adults: party.adults,
-                    children: party.children,
-                    propertyCode: propCode,
-                    propertyName: room.propertyName,
-                    roomName: room.roomName,
-                    priceText: room.priceText,
-                    pricePerNight: room.pricePerNight,
-                    description: room.description,
-                    bookingUrl: room.bookingUrl,
-                    segmentKind: seg.kind,
-                    segmentLabel: seg.label,
-                    checkIn: seg.checkIn,
-                    checkOut: seg.checkOut,
-                    nights: seg.nights
-                  });
-                } else {
-                  excludedCount += 1;
-                }
+          for (const { code: propCode } of properties) {
+            const matchedRooms = [];
+            let excludedCount = 0;
+            for (const room of rawRooms) {
+              if (room.propertyCode !== propCode) continue;
+              if (roomMatchesWatch(room, watch).matched) {
+                matchedRooms.push(room);
+                matches.push({
+                  key: `${watch.id}|${party.key}|${propCode}|${seg.checkIn}|${seg.checkOut}|${room.roomName}`,
+                  watchId: watch.id,
+                  watchName: watch.name,
+                  partyKey: party.key,
+                  adults: party.adults,
+                  children: party.children,
+                  propertyCode: propCode,
+                  propertyName: room.propertyName,
+                  roomName: room.roomName,
+                  priceText: room.priceText,
+                  pricePerNight: room.pricePerNight,
+                  description: room.description,
+                  bookingUrl: room.bookingUrl,
+                  segmentKind: seg.kind,
+                  segmentLabel: seg.label,
+                  checkIn: seg.checkIn,
+                  checkOut: seg.checkOut,
+                  nights: seg.nights
+                });
+              } else {
+                excludedCount += 1;
               }
-
-              partyResult.excludedCountByProperty[propCode] += excludedCount;
-              partyResult.segmentStatus[propCode][segKey] = {
-                kind: seg.kind,
-                label: seg.label,
-                checkIn: seg.checkIn,
-                checkOut: seg.checkOut,
-                status: matchedRooms.length > 0 ? 'available' : 'sold_out',
-                matchCount: matchedRooms.length,
-                excludedCount,
-                rooms: matchedRooms
-              };
-            } catch (err) {
-              // A site-wide outage means every remaining segment would fail too, so stop and report it once.
-              if (err.code === 'SITE_OFFLINE') throw err;
-              partyResult.errors.push({
-                propertyCode: propCode,
-                propertyName: prop.name,
-                segmentLabel: seg.label,
-                message: err.message
-              });
-              partyResult.segmentStatus[propCode][segKey] = {
-                kind: seg.kind,
-                label: seg.label,
-                checkIn: seg.checkIn,
-                checkOut: seg.checkOut,
-                status: 'error',
-                matchCount: 0,
-                excludedCount: 0,
-                error: err.message,
-                rooms: []
-              };
             }
+
+            partyResult.excludedCountByProperty[propCode] += excludedCount;
+            partyResult.segmentStatus[propCode][segKey] = {
+              ...segment,
+              status: matchedRooms.length > 0 ? 'available' : 'sold_out',
+              matchCount: matchedRooms.length,
+              excludedCount,
+              rooms: matchedRooms
+            };
           }
         }
       }
@@ -315,6 +367,7 @@ class YosemiteScraper {
 
     const errors = partyResults.flatMap(p => p.errors);
     if (errors.length > 0 && errors.length === totalSteps) {
+      if (errors.every(err => err.code === 'SITE_REJECTED')) throw new SiteRejectedError();
       const { propertyName, message } = errors[0];
       throw new Error(`Yosemite returned no usable search results. ${propertyName}: ${message}`);
     }

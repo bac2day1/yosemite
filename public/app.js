@@ -204,7 +204,9 @@
   }
 
   // Openings nobody still needs (because those nights are booked) are hidden
-  const liveMatches = watch => (appState.state.watchResults[watch.id]?.matches || []).filter(m => roomsForMatch(watch, m).length > 0);
+  const liveMatches = watch => (appState.state.watchResults[watch.id]?.matches || []).filter(
+    m => m.checkOut === addDay(m.checkIn) && roomsForMatch(watch, m).length > 0
+  );
 
   async function setBooked(watchId, { nights, booked, roomId, partyKey }) {
     const res = await api(`/api/watches/${watchId}/booked`, { method: 'POST', body: JSON.stringify({ nights, booked, roomId, partyKey }) });
@@ -226,7 +228,7 @@
   }
 
   function segPill(seg, prop) {
-    const short = seg.kind === 'full' ? 'Full stay' : seg.label.replace('Night of ', '');
+    const short = shortDay(seg.checkIn);
     const full = seg.kind === 'full' ? ' seg-full' : '';
     if (seg.status === 'available') {
       return `<a class="seg open${full}" href="${escapeHtml(prop.bookingUrl)}" target="_blank" rel="noopener" title="Open on Yosemite’s reservation site">${ico('check')}${escapeHtml(short)}${seg.matchCount > 1 ? ` · ${seg.matchCount}` : ''}</a>`;
@@ -273,12 +275,14 @@
       const isRunning = appState.runtime.running?.watchId === w.id;
       const isQueued = appState.runtime.queue.includes(w.id);
       const failure = appState.state.watchErrors?.[w.id];
+      const rejected = failure?.code === 'SITE_REJECTED';
+      const manualSearchUrl = appState.properties[w.properties[0]]?.bookingUrl;
       const stay = formatStay(w.checkIn, w.checkOut);
       const nights = nightsBetween(w.checkIn, w.checkOut);
       const rooms = roomsOf(w);
       const multiRoom = rooms.length > 1;
       const allBooked = allRoomsBooked(w);
-      const trackNights = w.matchMode === 'both' && nights.length > 1;
+      const trackNights = nights.length > 0;
       const groups = partyGroups(w);
 
       // One row of nights per needed room. A booked night is shown by its calendar-check icon alone.
@@ -301,7 +305,8 @@
       const failureHtml = failure ? `
         <div class="alert alert-warn" role="status">
           ${ico('triangle-alert')}
-          <div><strong>The last check didn’t finish</strong> · ${escapeHtml(formatTimeAgo(failure.at))}<br /><span>${escapeHtml(failure.message)}${/keep trying|retry/i.test(failure.message) ? '' : ' We’ll retry automatically.'}</span></div>
+          <div><strong>${rejected ? 'Availability could not be verified' : 'The last check didn’t finish'}</strong> · ${escapeHtml(formatTimeAgo(failure.at))}<br /><span>${escapeHtml(failure.message)}${/keep trying|retry/i.test(failure.message) ? '' : ' We’ll retry automatically.'}</span>
+          ${rejected && manualSearchUrl ? `<br /><a href="${escapeHtml(manualSearchUrl)}" target="_blank" rel="noopener">Check on Yosemite’s site ${ico('external-link')}</a>` : ''}</div>
         </div>` : '';
       const lastChecked = res?.checkedAt
         ? formatTimeAgo(res.checkedAt)
@@ -316,7 +321,7 @@
         w.excludeTents ? `<li class="chip chip-rule">${ico('ban')}<span>No tents</span></li>` : '',
         w.requirePrivateBath ? `<li class="chip chip-rule">${ico('shield-check')}<span>Private bath</span></li>` : '',
         w.maxPricePerNight ? `<li class="chip chip-rule">${ico('wallet')}<span>Up to $${w.maxPricePerNight}/night</span></li>` : '',
-        `<li class="chip chip-rule">${ico('moon')}<span>${w.matchMode === 'both' ? 'Full stay + single nights' : 'Full stay only'}</span></li>`
+        `<li class="chip chip-rule">${ico('moon')}<span>Night-by-night search</span></li>`
       ].join('');
 
       const matchesHtml = matches.length > 0 ? `
@@ -358,15 +363,11 @@
           const segMap = pr?.segmentStatus?.[code] || {};
           const excluded = pr?.excludedCountByProperty?.[code] || 0;
           const ordered = [];
-          const fullSeg = segMap[`${w.checkIn}:${w.checkOut}`];
-          if (fullSeg) ordered.push(segPill(fullSeg, prop));
-          if (w.matchMode === 'both') {
-            for (const n of nights) {
-              if (bookedAll.has(n)) {
-                ordered.push(`<span class="seg booked" title="Booked" aria-label="${escapeHtml(shortDay(n))}: booked">${ico('calendar-check')}${escapeHtml(shortDay(n))}</span>`);
-              } else if (segMap[`${n}:${addDay(n)}`]) {
-                ordered.push(segPill(segMap[`${n}:${addDay(n)}`], prop));
-              }
+          for (const n of nights) {
+            if (bookedAll.has(n)) {
+              ordered.push(`<span class="seg booked" title="Booked" aria-label="${escapeHtml(shortDay(n))}: booked">${ico('calendar-check')}${escapeHtml(shortDay(n))}</span>`);
+            } else if (segMap[`${n}:${addDay(n)}`]) {
+              ordered.push(segPill(segMap[`${n}:${addDay(n)}`], prop));
             }
           }
           const pills = ordered.length
@@ -558,7 +559,6 @@
     setEditorRooms(watch?.roomSlots?.length ? watch.roomSlots : [{ label: '', adults: 2, children: 2 }]);
     $('wfExcludeTents').checked = watch ? Boolean(watch.excludeTents) : true;
     $('wfRequireBath').checked = watch ? Boolean(watch.requirePrivateBath) : true;
-    $('wfMatchMode').value = watch?.matchMode || 'both';
     $('wfInterval').value = String(watch?.intervalMinutes || 10);
     $('wfMaxPrice').value = watch?.maxPricePerNight ?? '';
     $('wfNotes').value = watch?.notes || '';
@@ -732,7 +732,6 @@
         properties: props,
         excludeTents: $('wfExcludeTents').checked,
         requirePrivateBath: $('wfRequireBath').checked,
-        matchMode: $('wfMatchMode').value,
         intervalMinutes: Number($('wfInterval').value),
         maxPricePerNight: $('wfMaxPrice').value ? Number($('wfMaxPrice').value) : null,
         notes: $('wfNotes').value.trim(),
@@ -805,7 +804,8 @@
     });
     es.addEventListener('watchError', e => {
       const data = JSON.parse(e.data);
-      appState.state.watchErrors = { ...appState.state.watchErrors, [data.watchId]: { message: data.message, at: data.at } };
+      const { watchId, ...failure } = data;
+      appState.state.watchErrors = { ...appState.state.watchErrors, [watchId]: failure };
       renderWatches();
     });
     es.addEventListener('watchResult', e => {

@@ -74,7 +74,6 @@ function createDefaultConfig() {
         excludeTents: true,
         requirePrivateBath: true,
         maxPricePerNight: null,
-        matchMode: 'both', // 'full' | 'both'
         intervalMinutes: 10,
         notes: 'Two families (2 adults + 2 kids each), each booking their own room, one at a time. Indoor rooms & wooden cabins with bath only — no tents, no offsite.'
       },
@@ -91,7 +90,6 @@ function createDefaultConfig() {
         excludeTents: false,
         requirePrivateBath: false,
         maxPricePerNight: null,
-        matchMode: 'both',
         intervalMinutes: 10,
         notes: 'One of the two families is happy with Housekeeping Camp in Yosemite Valley.'
       }
@@ -252,7 +250,6 @@ function validateWatchInput(input, existingId = null, existingWatch = null) {
     maxPricePerNight = Math.round(parsed);
   }
 
-  const matchMode = input.matchMode === 'full' ? 'full' : 'both';
 
   return {
     id: existingId || 'watch-' + crypto.randomBytes(4).toString('hex'),
@@ -265,7 +262,6 @@ function validateWatchInput(input, existingId = null, existingWatch = null) {
     excludeTents: Boolean(input.excludeTents),
     requirePrivateBath: Boolean(input.requirePrivateBath),
     maxPricePerNight,
-    matchMode,
     intervalMinutes,
     notes: String(input.notes || '').trim()
   };

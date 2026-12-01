@@ -2,13 +2,45 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { YosemiteScraper } = require('../src/scraper');
 
-test('each search returns to the booking form before submitting its dates', async () => {
+test('each search returns to the booking form before submitting its dates', async t => {
   const scraper = new YosemiteScraper();
   const submittedDates = [];
+  const submittedAt = [];
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
   let url = 'about:blank';
   let fields;
+  let resultText = 'Search results';
+  let invalidFields = [];
+  let summaryDate;
+  let summaryProperty = 'Yosemite Valley Lodge';
+  let cards = [{ roomName: 'Standard King', priceText: '$297.06' }];
+  const form = {
+    locator(selector) {
+      return {
+        async selectOption(value) {
+          assert.match(url, /\/Accommodations\//, 'the results page sort menu is not the booking form');
+          fields[selector] = value;
+        },
+        async fill(value) { fields[selector] = value; },
+        async press() {}
+      };
+    },
+    async evaluate() { return invalidFields; },
+    getByRole() {
+      return {
+        async click() {
+          const dates = [fields['#box-widget_ArrivalDate'], fields['#box-widget_DepartureDate']];
+          submittedDates.push(dates);
+          submittedAt.push(time);
+          const display = new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeZone: 'UTC' });
+          summaryDate = dates.map(date => display.format(new Date(`${date.slice(6)}-${date.slice(0, 2)}-${date.slice(3, 5)}`))).join(' - ');
+          url = 'https://reservations.ahlsmsworld.com/Yosemite/Plan-Your-Trip/Accommodation-Search/Results';
+        }
+      };
+    }
+  };
   const page = {
-    url: () => url,
     async goto(landing) {
       url = landing;
       fields = {};
@@ -17,30 +49,15 @@ test('each search returns to the booking form before submitting its dates', asyn
       return { jsonValue: async () => 'form' };
     },
     locator(selector) {
+      if (selector === 'form') return { filter: () => form };
       return {
         async waitFor() {},
-        async selectOption() {
-          assert.match(url, /\/Accommodations\//, 'the results page sort menu is not the booking form');
-        },
-        async fill(value) { fields[selector] = value; },
-        async press() {},
-        async innerText() { return 'Search results'; }
+        async innerText() { return resultText; },
+        async allTextContents() { return [summaryProperty, summaryDate, '2 Adults, 0 Children']; }
       };
     },
-    async waitForTimeout() {},
-    getByRole() {
-      return {
-        first: () => ({
-          async click() {
-            submittedDates.push([fields['#box-widget_ArrivalDate'], fields['#box-widget_DepartureDate']]);
-            url = 'https://reservations.ahlsmsworld.com/Yosemite/Plan-Your-Trip/Accommodation-Search/Results';
-          }
-        })
-      };
-    },
-    async evaluate() {
-      return [{ roomName: 'Standard King', priceText: '$297.06' }];
-    }
+    async waitForTimeout(ms) { time += ms; },
+    async evaluate() { return cards; }
   };
   const search = { propertyCode: 'Y', rooms: 1, adults: 2, children: 0 };
 
@@ -52,4 +69,77 @@ test('each search returns to the booking form before submitting its dates', asyn
     ['06/08/2027', '06/09/2027']
   ]);
   assert.equal(second[0].roomName, 'Standard King');
+  assert.ok(submittedAt[1] - submittedAt[0] >= 5000, 'consecutive searches are at least five seconds apart');
+
+  invalidFields = ['DepartureDate'];
+  await assert.rejects(scraper.searchOnce(page, { ...search, checkIn: '2027-06-08', checkOut: '2027-06-09' }), /requested values: DepartureDate/);
+  assert.equal(submittedDates.length, 2, 'a form with mismatched criteria must not be submitted');
+  invalidFields = [];
+
+  await assert.rejects(scraper.searchOnce(page, { ...search, adults: 1, checkIn: '2027-06-08', checkOut: '2027-06-09' }), /different property, date range, or guest count/);
+
+  resultText = 'Action not allowed';
+  await assert.rejects(
+    scraper.searchOnce(page, { ...search, checkIn: '2027-06-08', checkOut: '2027-06-09' }),
+    { code: 'SITE_REJECTED', message: /Availability is unknown/ }
+  );
+
+  resultText = 'Search results';
+  summaryProperty = 'All Yosemite Lodging';
+  cards = [
+    { propertyName: 'Curry Village', roomName: 'Cabin with bath' },
+    { propertyName: 'Housekeeping Camp', roomName: 'Standard Unit' },
+    { propertyName: 'Tuolumne Meadows Lodge', roomName: 'Tent' }
+  ];
+  const all = await scraper.searchOnce(page, { ...search, propertyCode: '_ALLPROPS_', checkIn: '2027-06-08', checkOut: '2027-06-09' });
+  assert.equal(fields['#box-widget_ProductSelection'], '_ALLPROPS_');
+  assert.deepEqual(all.map(room => [room.propertyCode, room.roomName]), [['D', 'Cabin with bath'], ['H', 'Standard Unit']]);
+  assert.match(all[1].bookingUrl, /Housekeeping-Camp$/);
+});
+
+test('April 14–16 sends exactly two all-lodging searches and keeps rooms under their properties', async () => {
+  const scraper = new YosemiteScraper();
+  scraper.ensureBrowser = async () => ({
+    newContext: async () => ({ async addInitScript() {}, async close() {} })
+  });
+  scraper.createConfiguredPage = async () => ({});
+  const searches = [];
+  scraper.searchOnce = async (_page, search) => {
+    searches.push(search);
+    if (search.checkIn === '2027-04-15') throw new Error('Booking site declined the search');
+    return [
+      { propertyCode: 'Y', propertyName: 'Yosemite Valley Lodge', roomName: 'Standard King' },
+      { propertyCode: 'D', propertyName: 'Curry Village', roomName: 'Heated Canvas Tent Cabin' },
+      { propertyCode: 'H', propertyName: 'Housekeeping Camp', roomName: 'Standard Unit' }
+    ];
+  };
+  const watch = {
+    id: 'w1', checkIn: '2027-04-14', checkOut: '2027-04-16', matchMode: 'both',
+    properties: ['D', 'Y', 'M', 'H'], excludeTents: true,
+    roomSlots: [{ id: 'r1', adults: 2, children: 2, bookedNights: [] }]
+  };
+  const progress = [];
+
+  const result = await scraper.checkWatch(watch, step => progress.push([step.step, step.totalSteps]));
+
+  assert.deepEqual(searches.map(s => [s.propertyCode, s.checkIn, s.checkOut]), [
+    ['_ALLPROPS_', '2027-04-14', '2027-04-15'],
+    ['_ALLPROPS_', '2027-04-15', '2027-04-16']
+  ]);
+  assert.deepEqual(progress, [[1, 2], [2, 2]]);
+  assert.deepEqual(result.matches.map(match => [match.propertyCode, match.roomName]), [['Y', 'Standard King'], ['H', 'Standard Unit']]);
+  assert.ok(result.matches.every(match => match.segmentKind === 'night'));
+  const party = result.parties[0];
+  assert.equal(party.segmentStatus.M['2027-04-14:2027-04-15'].status, 'sold_out');
+  assert.equal(party.segmentStatus.D['2027-04-14:2027-04-15'].excludedCount, 1);
+  assert.equal(party.segmentStatus.Y['2027-04-14:2027-04-15'].matchCount, 1);
+  for (const code of watch.properties) {
+    assert.equal(party.segmentStatus[code]['2027-04-15:2027-04-16'].status, 'error');
+  }
+  assert.equal(result.errors.length, 1);
+
+  searches.length = 0;
+  const singleProperty = await scraper.checkWatch({ ...watch, properties: ['Y'], matchMode: 'full', checkOut: '2027-04-15' });
+  assert.deepEqual(searches.map(s => s.propertyCode), ['_ALLPROPS_']);
+  assert.deepEqual(singleProperty.matches.map(m => m.propertyCode), ['Y']);
 });

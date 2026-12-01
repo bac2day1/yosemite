@@ -74,13 +74,15 @@ test('a failed check is broadcast as a watchError instead of staying silent', as
   assert.match(failure.data.message, /offline/);
 });
 
-test('when every search fails, the scheduler keeps the previous openings and reports a failed check', async () => {
+test('when Yosemite rejects every search, the scheduler keeps previous openings and reports unknown availability', async () => {
   const scraper = new YosemiteScraper();
   scraper.ensureBrowser = async () => ({
     newContext: async () => ({ async addInitScript() {}, async close() {} })
   });
   scraper.createConfiguredPage = async () => ({});
-  scraper.searchOnce = async () => { throw new Error('Booking form did not load'); };
+  scraper.searchOnce = async () => {
+    throw Object.assign(new Error('Action not allowed'), { code: 'SITE_REJECTED' });
+  };
   const { scheduler, events, state } = makeScheduler(scraper);
   const previous = { matches: [match] };
   state.watchResults.w1 = previous;
@@ -90,9 +92,9 @@ test('when every search fails, the scheduler keeps the previous openings and rep
 
   await scheduler.processQueue();
 
-  assert.match(state.watchErrors.w1.message, /Booking form did not load/);
+  assert.match(state.watchErrors.w1.message, /Availability is unknown/);
   assert.equal(state.watchResults.w1, previous);
   assert.deepEqual(state.seenKeys.w1, [match.key]);
-  assert.ok(events.some(e => e.type === 'watchError'));
+  assert.equal(events.find(e => e.type === 'watchError').data.code, 'SITE_REJECTED');
   assert.ok(!events.some(e => e.type === 'watchResult' || e.type === 'alert'));
 });

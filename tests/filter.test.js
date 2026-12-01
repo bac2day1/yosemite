@@ -75,12 +75,12 @@ test('enforces optional max nightly price cap', () => {
   assert.equal(roomMatchesWatch({ propertyCode: 'Y', roomName: 'Traditional 2 Doubles', pricePerNight: 349 }, cappedWatch).matched, true);
 });
 
-test('booked nights stop being checked but the full stay is still watched', () => {
-  const segs = buildDateSegments('2027-06-07', '2027-06-11', 'both', ['2027-06-08', '2027-06-10']);
-  assert.deepEqual(segs.map(s => `${s.kind}:${s.checkIn}`), ['full:2027-06-07', 'night:2027-06-07', 'night:2027-06-09']);
+test('booked nights stop being checked, including when every night is booked', () => {
+  const segs = buildDateSegments('2027-06-07', '2027-06-11', ['2027-06-08', '2027-06-10']);
+  assert.deepEqual(segs.map(s => `${s.kind}:${s.checkIn}`), ['night:2027-06-07', 'night:2027-06-09']);
 
-  const allBooked = buildDateSegments('2027-06-07', '2027-06-11', 'both', ['2027-06-07', '2027-06-08', '2027-06-09', '2027-06-10']);
-  assert.deepEqual(allBooked.map(s => s.kind), ['full']);
+  const allBooked = buildDateSegments('2027-06-07', '2027-06-11', ['2027-06-07', '2027-06-08', '2027-06-09', '2027-06-10']);
+  assert.deepEqual(allBooked, []);
 });
 
 test('booked nights are limited to valid dates inside the stay', () => {
@@ -100,7 +100,7 @@ test('rooms with the same guests share one search; different guests are searched
 test('a night is only skipped once every room sharing the search has booked it', () => {
   const rooms = [family('a', 2, 2, ['2027-06-08', '2027-06-09']), family('b', 2, 2, ['2027-06-08'])];
   assert.deepEqual(bookedInAllRooms(rooms), ['2027-06-08']);
-  const nights = buildDateSegments('2027-06-07', '2027-06-11', 'both', bookedInAllRooms(rooms)).filter(s => s.kind === 'night').map(s => s.checkIn);
+  const nights = buildDateSegments('2027-06-07', '2027-06-11', bookedInAllRooms(rooms)).map(s => s.checkIn);
   assert.deepEqual(nights, ['2027-06-07', '2027-06-09', '2027-06-10']);
 });
 
@@ -139,15 +139,10 @@ test('rooms needed: separate rooms, keeps booked nights on edit, and upgrades ol
   assert.equal(twoRooms.roomSlots.length, 2);
 });
 
-test('builds full stay plus all 4 individual nights for June 7-11, 2027', () => {
-  const segs = buildDateSegments('2027-06-07', '2027-06-11', 'both');
-  assert.equal(segs.length, 5);
-  assert.equal(segs[0].kind, 'full');
-  assert.equal(segs[0].checkIn, '2027-06-07');
-  assert.equal(segs[0].checkOut, '2027-06-11');
-  assert.equal(segs[0].nights, 4);
+test('builds only one-night searches before checkout', () => {
+  const segs = buildDateSegments('2027-06-07', '2027-06-11');
   assert.deepEqual(
-    segs.slice(1).map(s => [s.checkIn, s.checkOut]),
+    segs.map(s => [s.checkIn, s.checkOut]),
     [
       ['2027-06-07', '2027-06-08'],
       ['2027-06-08', '2027-06-09'],
@@ -156,8 +151,7 @@ test('builds full stay plus all 4 individual nights for June 7-11, 2027', () => 
     ]
   );
 
-  const fullOnly = buildDateSegments('2027-06-07', '2027-06-11', 'full');
-  assert.equal(fullOnly.length, 1);
+  assert.equal(buildDateSegments('2027-06-07', '2027-06-08').length, 1);
 });
 
 test('recognizes the reservation site maintenance page but not a normal page', () => {
